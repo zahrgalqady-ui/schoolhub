@@ -1,0 +1,420 @@
+import { sql } from 'drizzle-orm';
+import {
+  boolean,
+  index,
+  integer,
+  jsonb,
+  pgSchema,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+  varchar,
+} from 'drizzle-orm/pg-core';
+import { DEFAULT_WEEK_DAYS } from '../shared/schemas.ts';
+
+export const schoolhubSchema = pgSchema('schoolhub');
+
+export const roles = schoolhubSchema.table('roles', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: varchar('name', { length: 32 }).notNull().unique(),
+  description: varchar('description', { length: 255 }),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+});
+
+export const users = schoolhubSchema.table(
+  'users',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    roleId: uuid('role_id')
+      .notNull()
+      .references(() => roles.id, { onDelete: 'restrict' }),
+    username: varchar('username', { length: 64 }).notNull().unique(),
+    email: varchar('email', { length: 255 }).notNull().unique(),
+    passwordHash: text('password_hash').notNull(),
+    fullName: varchar('full_name', { length: 150 }).notNull(),
+    preferredLang: varchar('preferred_lang', { length: 5 }).default('en').notNull(),
+    isActive: boolean('is_active').default(true).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('users_role_id_idx').on(table.roleId),
+    index('users_is_active_idx').on(table.isActive),
+  ],
+);
+
+export const sessions = schoolhubSchema.table(
+  'sessions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenHash: varchar('token_hash', { length: 128 }).notNull().unique(),
+    ipAddress: varchar('ip_address', { length: 64 }),
+    userAgent: varchar('user_agent', { length: 512 }),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('sessions_user_id_idx').on(table.userId),
+    index('sessions_expires_at_idx').on(table.expiresAt),
+  ],
+);
+
+export const academicYears = schoolhubSchema.table(
+  'academic_years',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: varchar('name', { length: 100 }).notNull().unique(),
+    startDate: varchar('start_date', { length: 20 }).notNull(),
+    endDate: varchar('end_date', { length: 20 }).notNull(),
+    isCurrent: boolean('is_current').default(false).notNull(),
+    weekDays: jsonb('week_days').$type<string[]>().default([...DEFAULT_WEEK_DAYS]).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('academic_years_single_current_idx')
+      .on(table.isCurrent)
+      .where(sql`${table.isCurrent} = true`),
+  ],
+);
+
+export const groups = schoolhubSchema.table(
+  'groups',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: varchar('name', { length: 120 }).notNull(),
+    gradeLevel: varchar('grade_level', { length: 64 }).notNull(),
+    academicYearId: uuid('academic_year_id').references(() => academicYears.id, {
+      onDelete: 'set null',
+    }),
+    academicYear: varchar('academic_year', { length: 32 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('groups_academic_year_id_idx').on(table.academicYearId),
+    uniqueIndex('groups_name_year_unique_idx').on(table.name, table.academicYear),
+  ],
+);
+
+export const students = schoolhubSchema.table(
+  'students',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .unique()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    groupId: uuid('group_id').references(() => groups.id, { onDelete: 'set null' }),
+    studentCode: varchar('student_code', { length: 64 }).notNull().unique(),
+    dateOfBirth: varchar('date_of_birth', { length: 20 }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('students_user_id_idx').on(table.userId),
+    index('students_group_id_idx').on(table.groupId),
+  ],
+);
+
+export const parentStudents = schoolhubSchema.table(
+  'parent_students',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    parentUserId: uuid('parent_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    relationship: varchar('relationship', { length: 64 }).default('parent').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('parent_students_unique_idx').on(table.parentUserId, table.studentId),
+    index('parent_students_parent_user_id_idx').on(table.parentUserId),
+    index('parent_students_student_id_idx').on(table.studentId),
+  ],
+);
+
+export const teachers = schoolhubSchema.table(
+  'teachers',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .unique()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    employeeCode: varchar('employee_code', { length: 64 }).notNull().unique(),
+    specialization: varchar('specialization', { length: 150 }),
+    phone: varchar('phone', { length: 40 }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [index('teachers_user_id_idx').on(table.userId)],
+);
+
+export const subjects = schoolhubSchema.table('subjects', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: varchar('name', { length: 120 }).notNull(),
+  nameAr: varchar('name_ar', { length: 120 }),
+  code: varchar('code', { length: 32 }).notNull().unique(),
+  color: varchar('color', { length: 24 }).default('#2563EB').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+});
+
+export const teacherSubjects = schoolhubSchema.table(
+  'teacher_subjects',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    teacherId: uuid('teacher_id')
+      .notNull()
+      .references(() => teachers.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('teacher_subjects_unique_idx').on(table.teacherId, table.subjectId),
+    index('teacher_subjects_teacher_id_idx').on(table.teacherId),
+    index('teacher_subjects_subject_id_idx').on(table.subjectId),
+  ],
+);
+
+export const rooms = schoolhubSchema.table('rooms', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: varchar('name', { length: 100 }).notNull().unique(),
+  building: varchar('building', { length: 100 }),
+  capacity: integer('capacity').default(30).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+});
+
+export const periods = schoolhubSchema.table('periods', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  orderIndex: integer('order_index').notNull().unique(),
+  label: varchar('label', { length: 80 }).notNull(),
+  labelAr: varchar('label_ar', { length: 80 }),
+  startTime: varchar('start_time', { length: 10 }).notNull(),
+  endTime: varchar('end_time', { length: 10 }).notNull(),
+  isBreak: boolean('is_break').default(false).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+});
+
+export const timetableEntries = schoolhubSchema.table(
+  'timetable_entries',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    groupId: uuid('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'cascade' }),
+    day: varchar('day', { length: 10 }).notNull(),
+    periodId: uuid('period_id')
+      .notNull()
+      .references(() => periods.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'restrict' }),
+    teacherId: uuid('teacher_id')
+      .notNull()
+      .references(() => teachers.id, { onDelete: 'restrict' }),
+    roomId: uuid('room_id')
+      .notNull()
+      .references(() => rooms.id, { onDelete: 'restrict' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('timetable_group_slot_unique_idx').on(table.groupId, table.day, table.periodId),
+    uniqueIndex('timetable_teacher_slot_unique_idx').on(table.teacherId, table.day, table.periodId),
+    uniqueIndex('timetable_room_slot_unique_idx').on(table.roomId, table.day, table.periodId),
+    index('timetable_group_id_idx').on(table.groupId),
+    index('timetable_teacher_id_idx').on(table.teacherId),
+    index('timetable_room_id_idx').on(table.roomId),
+    index('timetable_period_id_idx').on(table.periodId),
+    index('timetable_subject_id_idx').on(table.subjectId),
+  ],
+);
+
+export const lessons = schoolhubSchema.table(
+  'lessons',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    title: varchar('title', { length: 200 }).notNull(),
+    lessonDate: varchar('lesson_date', { length: 20 }).notNull(),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'restrict' }),
+    groupId: uuid('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'cascade' }),
+    teacherId: uuid('teacher_id')
+      .notNull()
+      .references(() => teachers.id, { onDelete: 'restrict' }),
+    periodId: uuid('period_id').references(() => periods.id, { onDelete: 'set null' }),
+    objectives: text('objectives'),
+    notes: text('notes'),
+    homework: text('homework'),
+    status: varchar('status', { length: 20 }).default('planned').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('lessons_group_id_idx').on(table.groupId),
+    index('lessons_teacher_id_idx').on(table.teacherId),
+    index('lessons_subject_id_idx').on(table.subjectId),
+    index('lessons_period_id_idx').on(table.periodId),
+    index('lessons_date_idx').on(table.lessonDate),
+  ],
+);
+
+export const lessonFiles = schoolhubSchema.table(
+  'lesson_files',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    lessonId: uuid('lesson_id')
+      .notNull()
+      .references(() => lessons.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 200 }).notNull(),
+    url: text('url').notNull(),
+    fileType: varchar('file_type', { length: 40 }).default('link').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [index('lesson_files_lesson_id_idx').on(table.lessonId)],
+);
+
+export const attendance = schoolhubSchema.table(
+  'attendance',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    lessonId: uuid('lesson_id')
+      .notNull()
+      .references(() => lessons.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    status: varchar('status', { length: 20 }).default('present').notNull(),
+    remarks: varchar('remarks', { length: 300 }),
+    recordedBy: uuid('recorded_by').references(() => users.id, { onDelete: 'set null' }),
+    recordedAt: timestamp('recorded_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('attendance_lesson_student_unique_idx').on(table.lessonId, table.studentId),
+    index('attendance_lesson_id_idx').on(table.lessonId),
+    index('attendance_student_id_idx').on(table.studentId),
+    index('attendance_recorded_by_idx').on(table.recordedBy),
+  ],
+);
+
+export const messages = schoolhubSchema.table(
+  'messages',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    senderId: uuid('sender_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    recipientId: uuid('recipient_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    subject: varchar('subject', { length: 200 }).notNull(),
+    body: text('body').notNull(),
+    isRead: boolean('is_read').default(false).notNull(),
+    readAt: timestamp('read_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('messages_sender_id_idx').on(table.senderId),
+    index('messages_recipient_id_idx').on(table.recipientId),
+    index('messages_is_read_idx').on(table.isRead),
+  ],
+);
+
+export const announcements = schoolhubSchema.table(
+  'announcements',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    authorId: uuid('author_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    groupId: uuid('group_id').references(() => groups.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 200 }).notNull(),
+    body: text('body').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('announcements_author_id_idx').on(table.authorId),
+    index('announcements_group_id_idx').on(table.groupId),
+  ],
+);
+
+export const notifications = schoolhubSchema.table(
+  'notifications',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    type: varchar('type', { length: 40 }).notNull(),
+    title: varchar('title', { length: 200 }).notNull(),
+    body: text('body').notNull(),
+    link: varchar('link', { length: 300 }),
+    isRead: boolean('is_read').default(false).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('notifications_user_id_idx').on(table.userId),
+    index('notifications_is_read_idx').on(table.isRead),
+  ],
+);
+
+export const backgroundJobs = schoolhubSchema.table(
+  'background_jobs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    type: varchar('type', { length: 64 }).notNull(),
+    status: varchar('status', { length: 32 }).default('pending').notNull(),
+    totalItems: integer('total_items').default(0).notNull(),
+    processedItems: integer('processed_items').default(0).notNull(),
+    result: jsonb('result'),
+    error: text('error'),
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('background_jobs_created_by_idx').on(table.createdBy),
+    index('background_jobs_status_idx').on(table.status),
+  ],
+);
+
+export const syncOperations = schoolhubSchema.table(
+  'sync_operations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    operationId: varchar('operation_id', { length: 128 }).notNull(),
+    entityType: varchar('entity_type', { length: 64 }).notNull(),
+    entityId: uuid('entity_id'),
+    operationType: varchar('operation_type', { length: 64 }).notNull(),
+    payloadHash: varchar('payload_hash', { length: 64 }).notNull(),
+    status: varchar('status', { length: 24 }).default('processing').notNull(),
+    httpStatus: integer('http_status').default(200).notNull(),
+    responseBody: jsonb('response_body').$type<Record<string, unknown>>().default({}).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }),
+  },
+  (table) => [
+    uniqueIndex('sync_operations_user_operation_unique').on(table.userId, table.operationId),
+    index('sync_operations_user_id_idx').on(table.userId),
+    index('sync_operations_entity_idx').on(table.entityType, table.entityId),
+    index('sync_operations_created_at_idx').on(table.createdAt),
+    index('sync_operations_expires_at_idx')
+      .on(table.expiresAt)
+      .where(sql`${table.expiresAt} is not null`),
+  ],
+);
+

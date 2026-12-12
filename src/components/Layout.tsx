@@ -1,0 +1,449 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Bell,
+  BookOpen,
+  BookOpenCheck,
+  BookText,
+  Building2,
+  CalendarDays,
+  CheckCheck,
+  ClipboardCheck,
+  GraduationCap,
+  Languages,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  MessageSquare,
+  Moon,
+  Sun,
+  Users,
+  UsersRound,
+  X,
+} from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
+import { NavLink, useNavigate } from 'react-router-dom';
+import type {
+  NotificationDto,
+  NotificationsResponseDto,
+  SupportedLang,
+} from '../../shared/schemas.ts';
+import { useAuth } from '../contexts/AuthContext.tsx';
+import { useTheme } from '../contexts/ThemeContext.tsx';
+import { apiRequest } from '../lib/api.ts';
+
+interface LayoutProps {
+  pageTitle: string;
+  children: ReactNode;
+}
+
+const PREVIEW_NOTIFICATIONS: NotificationDto[] = [
+  {
+    id: '95000000-0000-4000-8000-000000000001',
+    type: 'announcement',
+    title: 'Midterm Schedule Published',
+    body: 'Check the updated weekly timetable for Science Lab slots.',
+    link: '/messages',
+    isRead: false,
+    createdAt: '2026-12-11T05:15:00.000Z',
+  },
+  {
+    id: '95000000-0000-4000-8000-000000000002',
+    type: 'message',
+    title: 'Lab Safety Reminder',
+    body: 'Layla Hassan: Please remind students to bring lab notebooks.',
+    link: '/messages',
+    isRead: false,
+    createdAt: '2026-12-10T14:20:00.000Z',
+  },
+];
+
+export function Layout({ pageTitle, children }: LayoutProps) {
+  const { t, i18n } = useTranslation();
+  const { user, isPreviewMode, logout, switchLanguage } = useAuth();
+  const { theme, toggleTheme } = useTheme();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [previewNotifs, setPreviewNotifs] = useState<NotificationDto[]>(PREVIEW_NOTIFICATIONS);
+  const notifContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const currentLang: SupportedLang = i18n.language === 'ar' ? 'ar' : 'en';
+  const nextLang: SupportedLang = currentLang === 'en' ? 'ar' : 'en';
+
+  const notificationsQuery = useQuery<NotificationsResponseDto>({
+    queryKey: ['notifications', 'bell'],
+    enabled: !isPreviewMode && Boolean(user),
+    refetchInterval: 15_000,
+    queryFn: () => apiRequest<NotificationsResponseDto>('/api/notifications?limit=12&offset=0'),
+  });
+
+  const markReadMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiRequest<{ ok: boolean }>(`/api/notifications/${id}/read`, { method: 'PATCH' }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+    },
+  });
+
+  const markAllReadMutation = useMutation({
+    mutationFn: () =>
+      apiRequest<{ ok: boolean }>('/api/notifications/read-all', { method: 'POST' }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+    },
+  });
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        notifContainerRef.current &&
+        !notifContainerRef.current.contains(event.target as Node)
+      ) {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [notifOpen]);
+
+  const notificationsList = isPreviewMode
+    ? previewNotifs
+    : (notificationsQuery.data?.items ?? []);
+  const unreadNotifCount = isPreviewMode
+    ? previewNotifs.filter((n) => !n.isRead).length
+    : (notificationsQuery.data?.unreadCount ?? 0);
+
+  const handleNotificationClick = (notif: NotificationDto) => {
+    if (!notif.isRead) {
+      if (isPreviewMode) {
+        setPreviewNotifs((prev) =>
+          prev.map((n) => (n.id === notif.id ? { ...n, isRead: true } : n)),
+        );
+      } else {
+        void markReadMutation.mutateAsync(notif.id);
+      }
+    }
+    setNotifOpen(false);
+    if (notif.link && notif.link.startsWith('/')) {
+      navigate(notif.link);
+    }
+  };
+
+  const handleMarkAllRead = () => {
+    if (isPreviewMode) {
+      setPreviewNotifs((prev) => prev.map((n) => ({ ...n, isRead: true })));
+      return;
+    }
+    void markAllReadMutation.mutateAsync();
+  };
+
+  const handleLanguageSwitch = () => {
+    void switchLanguage(nextLang);
+  };
+
+  const handleLogout = () => {
+    void logout();
+  };
+
+  const isStaff = user?.role === 'admin' || user?.role === 'teacher';
+
+  const navItems = [
+    {
+      to: '/',
+      label: t('nav.overview'),
+      icon: LayoutDashboard,
+      visible: true,
+    },
+    {
+      to: '/timetable',
+      label: t('nav.timetable'),
+      icon: CalendarDays,
+      visible: true,
+    },
+    {
+      to: '/lessons',
+      label: t('nav.lessons'),
+      icon: BookText,
+      visible: true,
+    },
+    {
+      to: '/attendance',
+      label: t('nav.attendance'),
+      icon: ClipboardCheck,
+      visible: true,
+    },
+    {
+      to: '/messages',
+      label: t('nav.messages'),
+      icon: MessageSquare,
+      visible: true,
+    },
+    {
+      to: '/groups',
+      label: t('nav.groups'),
+      icon: UsersRound,
+      visible: isStaff,
+    },
+    {
+      to: '/teachers',
+      label: t('nav.teachers'),
+      icon: GraduationCap,
+      visible: isStaff,
+    },
+    {
+      to: '/subjects',
+      label: t('nav.subjects'),
+      icon: BookOpen,
+      visible: isStaff,
+    },
+    {
+      to: '/setup',
+      label: t('nav.setup'),
+      icon: Building2,
+      visible: isStaff,
+    },
+    {
+      to: '/users',
+      label: t('nav.users'),
+      icon: Users,
+      visible: user?.role === 'admin',
+    },
+    {
+      to: '/catalog',
+      label: t('nav.catalog') || 'Catalog',
+      icon: BookOpen,
+      visible: true,
+    },
+  ].filter((item) => item.visible);
+
+  const sidebarContent = (
+    <div className="flex h-full flex-col bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800">
+      <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
+            <BookOpenCheck className="h-4 w-4" aria-hidden="true" />
+          </div>
+          <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap truncate">
+            {t('app.name')}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(false)}
+          className="lg:hidden inline-flex h-10 w-10 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-blue-600"
+          aria-label={t('nav.closeMenu')}
+        >
+          <X className="h-5 w-5" aria-hidden="true" />
+        </button>
+      </div>
+
+      <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Primary navigation">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          return (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.to === '/'}
+              onClick={() => setMobileMenuOpen(false)}
+              className={({ isActive }) =>
+                [
+                  'flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap min-h-[44px]',
+                  'focus-visible:outline-2 focus-visible:outline-blue-600',
+                  isActive
+                    ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100',
+                ].join(' ')
+              }
+            >
+              <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">{item.label}</span>
+            </NavLink>
+          );
+        })}
+      </nav>
+
+      {user && (
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+              {user.fullName}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+              <span>{t(`roles.${user.role}`)}</span>
+              <span aria-hidden="true" className="mx-1.5">
+                ·
+              </span>
+              <span className="font-mono">{user.username}</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap min-h-[40px] focus-visible:outline-2 focus-visible:outline-blue-600"
+          >
+            <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>{isPreviewMode ? t('nav.exitPreview') : t('nav.signOut')}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer Overlay */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-slate-950/50"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative z-10 w-72 max-w-[85vw] h-full start-0">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm border-b border-slate-200 dark:border-slate-800">
+          <div className="flex items-center justify-between gap-4 px-4 sm:px-6 h-16">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                className="lg:hidden inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-blue-600"
+                aria-label={t('nav.openMenu')}
+              >
+                <Menu className="h-5 w-5" aria-hidden="true" />
+              </button>
+              <h1 className="text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {pageTitle}
+              </h1>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {/* Notification Bell with 15s polling */}
+              <div className="relative" ref={notifContainerRef}>
+                <button
+                  type="button"
+                  onClick={() => setNotifOpen((prev) => !prev)}
+                  className="relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+                  aria-label={t('notifications.title')}
+                >
+                  <Bell className="h-4 w-4" aria-hidden="true" />
+                  {unreadNotifCount > 0 && (
+                    <span className="absolute -top-1 -end-1 min-w-[18px] h-[18px] px-1 rounded-full bg-blue-600 text-[10px] font-bold text-white flex items-center justify-center tabular-nums">
+                      {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+                    </span>
+                  )}
+                </button>
+
+                {notifOpen && (
+                  <div className="absolute end-0 mt-2 w-80 max-w-[90vw] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg z-50 overflow-hidden">
+                    <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-4 py-3">
+                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        {t('notifications.title')}
+                      </span>
+                      {unreadNotifCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleMarkAllRead}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                        >
+                          <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                          {t('notifications.markAllRead')}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                      {notificationsList.length === 0 ? (
+                        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          {t('notifications.empty')}
+                        </div>
+                      ) : (
+                        notificationsList.map((notif) => (
+                          <button
+                            key={notif.id}
+                            type="button"
+                            onClick={() => handleNotificationClick(notif)}
+                            className={`w-full text-start px-4 py-3 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer ${
+                              !notif.isRead ? 'bg-blue-50/50 dark:bg-blue-950/20' : ''
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span
+                                className={`text-xs font-semibold ${
+                                  !notif.isRead
+                                    ? 'text-slate-900 dark:text-slate-100'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {notif.title}
+                              </span>
+                              <span className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+                                {new Date(notif.createdAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
+                              {notif.body}
+                            </p>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleLanguageSwitch}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 min-h-[40px] focus-visible:outline-2 focus-visible:outline-blue-600"
+                aria-label={t('lang.switchTo')}
+              >
+                <Languages className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{t(`lang.${nextLang}`)}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600"
+                aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')}
+                title={theme === 'dark' ? t('theme.light') : t('theme.dark')}
+              >
+                {theme === 'dark' ? (
+                  <Sun className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Moon className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}

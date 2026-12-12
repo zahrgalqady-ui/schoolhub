@@ -1,0 +1,6 @@
+{
+  "name": "SchoolHub",
+  "description": "Full-stack school management system for classes, lessons, timetables, attendance, and communication.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
