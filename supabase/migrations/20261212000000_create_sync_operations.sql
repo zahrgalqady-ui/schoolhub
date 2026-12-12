@@ -1,13 +1,11 @@
 -- =============================================================================
 -- Migration: 20261212000000_create_sync_operations.sql
--- Purpose:   Server-side idempotency registry for SchoolHub sync operations.
+-- Purpose:   Server-side idempotency registry for SchoolHub sync operations
+--            with durable operation identity retention (compaction vs deletion).
 -- Schema:    schoolhub (isolated from public)
 -- Status:    DRAFT — DO NOT APPLY TO PRODUCTION WITHOUT EXPLICIT APPROVAL.
 -- =============================================================================
 
--- -----------------------------------------------------------------------------
--- UP MIGRATION
--- -----------------------------------------------------------------------------
 BEGIN;
 
 CREATE TABLE IF NOT EXISTS schoolhub.sync_operations (
@@ -23,12 +21,16 @@ CREATE TABLE IF NOT EXISTS schoolhub.sync_operations (
   response_body JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- Response cache expiration timestamp. When passed, cleanup compacts
+  -- response_body and sets status='expired' while RETAINING this identity row
+  -- so old operation_ids can never accidentally re-execute a mutation.
   expires_at TIMESTAMPTZ DEFAULT (NOW() + INTERVAL '30 days'),
+  compacted_at TIMESTAMPTZ NULL,
 
   CONSTRAINT sync_operations_user_operation_unique UNIQUE (user_id, operation_id),
   CONSTRAINT sync_operations_operation_id_len_chk CHECK (char_length(operation_id) >= 1 AND char_length(operation_id) <= 128),
   CONSTRAINT sync_operations_payload_hash_len_chk CHECK (char_length(payload_hash) = 64),
-  CONSTRAINT sync_operations_status_chk CHECK (status IN ('processing', 'completed', 'failed'))
+  CONSTRAINT sync_operations_status_chk CHECK (status IN ('processing', 'completed', 'failed', 'expired', 'needs_reconciliation'))
 );
 
 CREATE INDEX IF NOT EXISTS sync_operations_user_id_idx
@@ -42,16 +44,18 @@ CREATE INDEX IF NOT EXISTS sync_operations_created_at_idx
 
 CREATE INDEX IF NOT EXISTS sync_operations_expires_at_idx
   ON schoolhub.sync_operations(expires_at)
-  WHERE expires_at IS NOT NULL;
+  WHERE expires_at IS NOT NULL AND status IN ('completed', 'failed');
+
+CREATE INDEX IF NOT EXISTS sync_operations_processing_updated_idx
+  ON schoolhub.sync_operations(updated_at)
+  WHERE status = 'processing';
 
 -- -----------------------------------------------------------------------------
 -- Row Level Security (Defense in Depth)
 -- -----------------------------------------------------------------------------
--- Note: The current Express backend connects to Supabase PostgreSQL via
--- Drizzle ORM + Session pooler using the database owner role (which bypasses
--- RLS). Enabling RLS here ensures that if Supabase Data API / PostgREST is
--- ever exposed on the schoolhub schema, clients can ONLY read their own
--- operation records and cannot forge or mutate registry entries directly.
+-- Note: The Express backend connects via the `postgres` role (rolbypassrls=true)
+-- and enforces strict session-based ownership (`WHERE user_id = req.authUser.id`).
+-- RLS here protects against any direct PostgREST / Data API access.
 ALTER TABLE schoolhub.sync_operations ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON TABLE schoolhub.sync_operations FROM PUBLIC;
@@ -72,9 +76,6 @@ CREATE POLICY sync_operations_select_own
   FOR SELECT
   TO authenticated
   USING (auth.uid() = user_id);
-
--- No INSERT/UPDATE/DELETE policies are granted to anon/authenticated.
--- Writes must occur strictly inside trusted server-side transactions.
 
 COMMIT;
 

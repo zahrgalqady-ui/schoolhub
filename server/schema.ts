@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   index,
   integer,
@@ -91,12 +92,19 @@ export const groups = schoolhubSchema.table(
       onDelete: 'set null',
     }),
     academicYear: varchar('academic_year', { length: 32 }).notNull(),
+    version: integer('version').default(1).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
   },
   (table) => [
     index('groups_academic_year_id_idx').on(table.academicYearId),
-    uniqueIndex('groups_name_year_unique_idx').on(table.name, table.academicYear),
+    uniqueIndex('groups_name_year_unique_idx')
+      .on(table.name, table.academicYear)
+      .where(sql`${table.deletedAt} is null`),
+    index('groups_active_idx')
+      .on(table.gradeLevel, table.name)
+      .where(sql`${table.deletedAt} is null`),
   ],
 );
 
@@ -406,6 +414,7 @@ export const syncOperations = schoolhubSchema.table(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
     expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }),
+    compactedAt: timestamp('compacted_at', { withTimezone: true, mode: 'date' }),
   },
   (table) => [
     uniqueIndex('sync_operations_user_operation_unique').on(table.userId, table.operationId),
@@ -414,7 +423,27 @@ export const syncOperations = schoolhubSchema.table(
     index('sync_operations_created_at_idx').on(table.createdAt),
     index('sync_operations_expires_at_idx')
       .on(table.expiresAt)
-      .where(sql`${table.expiresAt} is not null`),
+      .where(sql`${table.expiresAt} is not null and ${table.status} in ('completed', 'failed')`),
+    index('sync_operations_processing_updated_idx')
+      .on(table.updatedAt)
+      .where(sql`${table.status} = 'processing'`),
   ],
 );
 
+export const syncChangeLog = schoolhubSchema.table(
+  'sync_change_log',
+  {
+    changeId: bigint('change_id', { mode: 'bigint' }).primaryKey(),
+    txid: text('txid').notNull(),
+    entityType: varchar('entity_type', { length: 64 }).notNull(),
+    entityId: uuid('entity_id').notNull(),
+    operationType: varchar('operation_type', { length: 16 }).notNull(),
+    version: integer('version').notNull(),
+    recordSnapshot: jsonb('record_snapshot').$type<Record<string, unknown>>().notNull(),
+    changedAt: timestamp('changed_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('sync_change_log_entity_cursor_idx').on(table.entityType, table.txid, table.changeId),
+    index('sync_change_log_entity_id_idx').on(table.entityType, table.entityId, table.changeId),
+  ],
+);

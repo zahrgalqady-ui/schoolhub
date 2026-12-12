@@ -33,6 +33,7 @@ export interface DetailedConflictResolution<T extends Record<string, unknown>> {
   resolved: T;
   conflictingFields: string[];
   reason: SyncConflictRecord['reason'];
+  bothDeleted?: boolean;
 }
 
 /**
@@ -116,16 +117,14 @@ export class ConflictResolver {
 
   /**
    * Performs field-level conflict analysis using optional `baseVersion` snapshot.
-   * - Deleted on server while local edit is pending: never silently resurrects;
-   *   flags `manual` for non-`server_wins` entities or returns `remote` with
-   *   `reason: 'server_deleted'` for `server_wins` (caller records audit snapshot).
-   * - `server_wins`: always returns `remote` with `conflictingFields` so caller
-   *   preserves both snapshots in `sync_conflicts` with `status: 'resolved_remote'`.
-   * - `merge_non_conflicting`: performs true three-way merge using `baseVersion`;
-   *   merges disjoint field edits and flags `manual` when both sides edited the
-   *   same field differently (or when no base snapshot exists for a differing field).
-   * - `manual_review` (also the safe fallback default): flags `manual` whenever
-   *   any non-metadata field differs.
+   * - Deleted on BOTH sides (R7): no conflict; returns `remote` with `bothDeleted: true`.
+   * - Local DELETE vs remote edit OR local edit vs remote DELETE (R7):
+   *   always `manual` for `merge_non_conflicting` and `manual_review`.
+   * - `server_wins`: returns `remote` with `conflictingFields` so caller records
+   *   audit snapshot (`status: 'resolved_remote'`).
+   * - `merge_non_conflicting`: true 3-way merge using `baseVersion`; merges disjoint
+   *   field edits and flags `manual` on overlapping edits or missing base snapshot.
+   * - `manual_review` (also fallback default): flags `manual` whenever any field differs.
    */
   resolveWithDetails<T extends Record<string, unknown> & { version: number; deleted_at?: string | null }>(
     entityType: string,
@@ -134,9 +133,25 @@ export class ConflictResolver {
     baseVersion?: Record<string, unknown> | null,
   ): DetailedConflictResolution<T> {
     const strategy = this.getStrategy(entityType);
+    const localDeleted = Boolean(localVersion.deleted_at);
+    const remoteDeleted = Boolean(remoteVersion.deleted_at);
 
-    // Server deleted record while local edit is pending
-    if (remoteVersion.deleted_at && !localVersion.deleted_at) {
+    // R7: Deleted on both sides -> no conflict, apply tombstone and drop queue
+    if (localDeleted && remoteDeleted) {
+      return {
+        action: 'remote',
+        resolved: {
+          ...remoteVersion,
+          version: Math.max(localVersion.version, remoteVersion.version),
+        } as T,
+        conflictingFields: [],
+        reason: 'server_deleted',
+        bothDeleted: true,
+      };
+    }
+
+    // R7: Remote deleted while local edit is pending
+    if (remoteDeleted && !localDeleted) {
       if (strategy === 'server_wins') {
         return {
           action: 'remote',
@@ -150,6 +165,24 @@ export class ConflictResolver {
         resolved: remoteVersion,
         conflictingFields: ['deleted_at'],
         reason: 'server_deleted',
+      };
+    }
+
+    // R7: Local deleted while remote edit is present
+    if (localDeleted && !remoteDeleted) {
+      if (strategy === 'server_wins') {
+        return {
+          action: 'remote',
+          resolved: remoteVersion,
+          conflictingFields: ['deleted_at'],
+          reason: 'version_mismatch',
+        };
+      }
+      return {
+        action: 'manual',
+        resolved: remoteVersion,
+        conflictingFields: ['deleted_at'],
+        reason: 'concurrent_edit',
       };
     }
 

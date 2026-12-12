@@ -3,7 +3,12 @@ import { getDb, type AppDatabase } from '../db.ts';
 import { computePayloadHash } from '../lib/canonicalHash.ts';
 import { syncOperations } from '../schema.ts';
 
-export type SyncOperationStatus = 'processing' | 'completed' | 'failed';
+export type SyncOperationStatus =
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'expired'
+  | 'needs_reconciliation';
 
 export interface SyncOperationRecord {
   id: string;
@@ -19,6 +24,7 @@ export interface SyncOperationRecord {
   createdAt: Date;
   updatedAt: Date;
   expiresAt: Date | null;
+  compactedAt: Date | null;
 }
 
 export interface IdempotentMutationResult {
@@ -72,6 +78,34 @@ export class IdempotencyInProgressError extends Error {
   }
 }
 
+export class IdempotencyExpiredError extends Error {
+  public readonly statusCode = 409;
+  public readonly code = 'OPERATION_EXPIRED';
+  public readonly entityId: string | null;
+  constructor(
+    entityId: string | null = null,
+    message = 'This operation already completed and its cached response has expired; do not re-execute blindly',
+  ) {
+    super(message);
+    this.name = 'IdempotencyExpiredError';
+    this.entityId = entityId;
+  }
+}
+
+export class IdempotencyReconciliationRequiredError extends Error {
+  public readonly statusCode = 409;
+  public readonly code = 'OPERATION_NEEDS_RECONCILIATION';
+  public readonly entityId: string | null;
+  constructor(
+    entityId: string | null = null,
+    message = 'Operation processing stalled and requires reconciliation before retrying',
+  ) {
+    super(message);
+    this.name = 'IdempotencyReconciliationRequiredError';
+    this.entityId = entityId;
+  }
+}
+
 const DEFAULT_OPERATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const OPERATION_ID_REGEX = /^[a-zA-Z0-9._:-]{1,128}$/;
 
@@ -87,7 +121,12 @@ export function validateOperationId(operationId: string): string {
 
 function toOperationRecord(row: typeof syncOperations.$inferSelect): SyncOperationRecord {
   const validStatus: SyncOperationStatus =
-    row.status === 'completed' || row.status === 'failed' ? row.status : 'processing';
+    row.status === 'completed' ||
+    row.status === 'failed' ||
+    row.status === 'expired' ||
+    row.status === 'needs_reconciliation'
+      ? row.status
+      : 'processing';
 
   return {
     id: row.id,
@@ -103,6 +142,7 @@ function toOperationRecord(row: typeof syncOperations.$inferSelect): SyncOperati
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     expiresAt: row.expiresAt ?? null,
+    compactedAt: row.compactedAt ?? null,
   };
 }
 
@@ -194,6 +234,14 @@ export async function executeIdempotentOperation(
         throw new IdempotencyInProgressError();
       }
 
+      if (existing.status === 'needs_reconciliation') {
+        throw new IdempotencyReconciliationRequiredError(existing.entityId ?? null);
+      }
+
+      if (existing.status === 'expired') {
+        throw new IdempotencyExpiredError(existing.entityId ?? null);
+      }
+
       const record = toOperationRecord(existing);
       return {
         replayed: true,
@@ -254,3 +302,56 @@ export async function getSyncOperationForUser(
 
   return rows[0] ? toOperationRecord(rows[0]) : null;
 }
+
+/**
+ * Compacts expired response bodies while RETAINING the durable operation identity
+ * row (`user_id`, `operation_id`, `payload_hash`, `entity_id`, `http_status`) so
+ * old operation IDs can NEVER accidentally re-execute a duplicate mutation.
+ */
+export async function compactExpiredSyncOperations(
+  now: Date = new Date(),
+  dbOverride?: AppDatabase,
+): Promise<number> {
+  const { inArray, lt } = await import('drizzle-orm');
+  const db = dbOverride ?? getDb();
+  const rows = await db
+    .update(syncOperations)
+    .set({
+      status: 'expired',
+      responseBody: { compacted: true },
+      compactedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        inArray(syncOperations.status, ['completed', 'failed']),
+        lt(syncOperations.expiresAt, now),
+      ),
+    )
+    .returning({ id: syncOperations.id });
+  return rows.length;
+}
+
+/**
+ * Transitions stale `processing` records older than `maxAgeMs` to
+ * `needs_reconciliation`. Never deletes them or allows blind re-execution.
+ */
+export async function recoverStaleProcessingOperations(
+  maxAgeMs: number = 5 * 60 * 1000,
+  now: Date = new Date(),
+  dbOverride?: AppDatabase,
+): Promise<number> {
+  const { lt } = await import('drizzle-orm');
+  const cutoff = new Date(now.getTime() - maxAgeMs);
+  const db = dbOverride ?? getDb();
+  const rows = await db
+    .update(syncOperations)
+    .set({
+      status: 'needs_reconciliation',
+      updatedAt: now,
+    })
+    .where(and(eq(syncOperations.status, 'processing'), lt(syncOperations.updatedAt, cutoff)))
+    .returning({ id: syncOperations.id });
+  return rows.length;
+}
+

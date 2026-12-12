@@ -8,6 +8,8 @@ import {
   type SyncQueueItem,
 } from '../contracts.ts';
 
+export const DEXIE_DB_VERSION = 4;
+
 export interface LocalAcademicYear extends BaseSyncEntity {
   name: string;
   start_date: string;
@@ -183,7 +185,9 @@ export class SchoolHubDexieDatabase extends Dexie {
       .upgrade(async (tx) => {
         const queueTable = tx.table('sync_queue');
         const metaTable = tx.table('sync_meta');
-        const items = (await queueTable.toArray()) as Array<Partial<SyncQueueItem> & { operation_id: string; created_at?: string }>;
+        const items = (await queueTable.toArray()) as Array<
+          Partial<SyncQueueItem> & { operation_id: string; created_at?: string }
+        >;
         items.sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
         let seq = 0;
         for (const item of items) {
@@ -191,7 +195,7 @@ export class SchoolHubDexieDatabase extends Dexie {
           await queueTable.update(item.operation_id, {
             seq: typeof item.seq === 'number' ? item.seq : seq,
             client_schema_version:
-              typeof item.client_schema_version === 'number' ? item.client_schema_version : 3,
+              typeof item.client_schema_version === 'number' ? item.client_schema_version : 1,
             idempotency_key: item.operation_id,
           });
         }
@@ -200,6 +204,29 @@ export class SchoolHubDexieDatabase extends Dexie {
           await metaTable.put({ key: QUEUE_SEQ_META_KEY, value: seq });
         }
       });
+
+    // Non-destructive v4 upgrade:
+    // - Add compound `[entity_type+entity_id+status]` index on `sync_conflicts` for deduplication (R1)
+    this.version(DEXIE_DB_VERSION).stores({
+      academic_years: 'id, name, is_current, sync_status',
+      groups: 'id, name, academic_year_id, sync_status',
+      students: 'id, user_id, group_id, student_code, sync_status',
+      teachers: 'id, user_id, employee_code, sync_status',
+      subjects: 'id, code, sync_status',
+      rooms: 'id, name, sync_status',
+      periods: 'id, order_index, sync_status',
+      timetable_entries: 'id, academic_year_id, group_id, subject_id, teacher_id, sync_status',
+      lessons: 'id, timetable_entry_id, group_id, subject_id, teacher_id, lesson_date, sync_status',
+      attendance: 'id, lesson_id, student_id, status, sync_status',
+      messages: 'id, sender_id, recipient_id, sync_status',
+      announcements: 'id, author_id, audience, sync_status',
+      sync_queue:
+        'operation_id, seq, entity_type, entity_id, [entity_type+entity_id], status, idempotency_key, owner_user_id, next_retry_at',
+      sync_cursors: 'key, user_id, entity_type',
+      sync_conflicts:
+        'id, user_id, entity_type, entity_id, status, [entity_type+entity_id+status]',
+      sync_meta: 'key',
+    });
   }
 }
 
@@ -277,6 +304,15 @@ export function setActiveDbUser(userId: string | null): SchoolHubDexieDatabase {
 
 export function getActiveDb(): SchoolHubDexieDatabase {
   return getDbForUser(activeUserIdForDb);
+}
+
+export async function closeDbForUser(userId: string): Promise<void> {
+  const dbName = getDatabaseNameForUser(userId);
+  const existing = dbRegistry.get(dbName);
+  if (existing) {
+    existing.close();
+    dbRegistry.delete(dbName);
+  }
 }
 
 export async function deleteDbForUser(userId: string): Promise<void> {

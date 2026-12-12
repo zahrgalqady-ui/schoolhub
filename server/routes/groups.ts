@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, notInArray } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 import {
@@ -32,8 +32,8 @@ groupsRouter.get(
       const db = getDb();
       const parsed = listGroupsQuerySchema.parse(req.query);
       const whereClause = parsed.academicYear
-        ? eq(groups.academicYear, parsed.academicYear)
-        : undefined;
+        ? and(eq(groups.academicYear, parsed.academicYear), isNull(groups.deletedAt))
+        : isNull(groups.deletedAt);
 
       const [groupRows, totalRows] = await Promise.all([
         db
@@ -154,7 +154,11 @@ groupsRouter.patch(
       const { id } = idParamSchema.parse(req.params);
       const input = updateGroupSchema.parse(req.body);
 
-      const [existing] = await db.select().from(groups).where(eq(groups.id, id)).limit(1);
+      const [existing] = await db
+        .select()
+        .from(groups)
+        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
+        .limit(1);
       if (!existing) {
         res.status(404).json({ error: 'Group not found' });
         return;
@@ -185,10 +189,16 @@ groupsRouter.patch(
           gradeLevel: input.gradeLevel ?? existing.gradeLevel,
           academicYearId: nextAcademicYearId,
           academicYear: nextAcademicYear,
+          version: sql`${groups.version} + 1`,
           updatedAt: new Date(),
         })
-        .where(eq(groups.id, id))
+        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
         .returning();
+
+      if (!updated) {
+        res.status(404).json({ error: 'Group not found' });
+        return;
+      }
 
       const [{ studentCount }] = await db
         .select({ studentCount: count() })
@@ -226,9 +236,16 @@ groupsRouter.delete(
       const db = getDb();
       const { id } = idParamSchema.parse(req.params);
 
+      // Soft-delete tombstone preserves deletion visibility for offline sync clients
+      const now = new Date();
       const [deleted] = await db
-        .delete(groups)
-        .where(eq(groups.id, id))
+        .update(groups)
+        .set({
+          deletedAt: now,
+          version: sql`${groups.version} + 1`,
+          updatedAt: now,
+        })
+        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
         .returning({ id: groups.id });
 
       if (!deleted) {
@@ -261,7 +278,7 @@ groupsRouter.get(
       const [group] = await db
         .select({ id: groups.id, name: groups.name })
         .from(groups)
-        .where(eq(groups.id, id))
+        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
         .limit(1);
 
       if (!group) {
@@ -312,7 +329,7 @@ groupsRouter.put(
       const [group] = await db
         .select({ id: groups.id })
         .from(groups)
-        .where(eq(groups.id, id))
+        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
         .limit(1);
 
       if (!group) {

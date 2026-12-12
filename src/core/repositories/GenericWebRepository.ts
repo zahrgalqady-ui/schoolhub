@@ -10,7 +10,6 @@ import {
 import {
   allocateNextQueueSeq,
   assertSupportedEntityType,
-  getActiveDb,
   getDbForUser,
   type SchoolHubDexieDatabase,
   type SyncTableName,
@@ -22,6 +21,14 @@ function requireOwnerUserId(ownerUserId: string): string {
     throw new Error('ownerUserId is required for repository operations to preserve account isolation.');
   }
   return trimmed;
+}
+
+/**
+ * Single canonical place that creates `operation_id` and its derived alias `idempotency_key`.
+ */
+function createOperationIdentity(): { operation_id: string; idempotency_key: string } {
+  const operation_id = crypto.randomUUID();
+  return { operation_id, idempotency_key: operation_id };
 }
 
 export class GenericWebRepository<T extends BaseSyncEntity> implements IBaseRepository<T> {
@@ -83,7 +90,7 @@ export class GenericWebRepository<T extends BaseSyncEntity> implements IBaseRepo
             .equals([this.entityType, entityData.id])
             .sortBy('seq');
           const withBase = queuedForEntity.find((q) => Boolean(q.base_payload));
-          basePayload = withBase?.base_payload ?? JSON.stringify(existing);
+          basePayload = withBase?.base_payload ?? null;
         }
       }
 
@@ -96,11 +103,11 @@ export class GenericWebRepository<T extends BaseSyncEntity> implements IBaseRepo
         device_id: entityData.device_id || 'browser-web-client',
       } as T;
 
-      const operationId = crypto.randomUUID();
+      const { operation_id, idempotency_key } = createOperationIdentity();
       const seq = await allocateNextQueueSeq(db);
 
       const syncQueueItem: SyncQueueItem = {
-        operation_id: operationId,
+        operation_id,
         seq,
         entity_type: this.entityType,
         entity_id: entity.id,
@@ -110,7 +117,8 @@ export class GenericWebRepository<T extends BaseSyncEntity> implements IBaseRepo
         created_at: now,
         retry_count: 0,
         status: 'pending',
-        idempotency_key: operationId,
+        processing_started_at: null,
+        idempotency_key,
         owner_user_id: userId,
         next_retry_at: null,
         base_version: existing ? baseVersion : null,
@@ -149,7 +157,7 @@ export class GenericWebRepository<T extends BaseSyncEntity> implements IBaseRepo
           .equals([this.entityType, id])
           .sortBy('seq');
         const withBase = queuedForEntity.find((q) => Boolean(q.base_payload));
-        basePayload = withBase?.base_payload ?? JSON.stringify(existing);
+        basePayload = withBase?.base_payload ?? null;
       }
 
       const deletedEntity = {
@@ -160,11 +168,11 @@ export class GenericWebRepository<T extends BaseSyncEntity> implements IBaseRepo
         sync_status: 'pending' as const,
       };
 
-      const operationId = crypto.randomUUID();
+      const { operation_id, idempotency_key } = createOperationIdentity();
       const seq = await allocateNextQueueSeq(db);
 
       const syncQueueItem: SyncQueueItem = {
-        operation_id: operationId,
+        operation_id,
         seq,
         entity_type: this.entityType,
         entity_id: id,
@@ -174,7 +182,8 @@ export class GenericWebRepository<T extends BaseSyncEntity> implements IBaseRepo
         created_at: now,
         retry_count: 0,
         status: 'pending',
-        idempotency_key: operationId,
+        processing_started_at: null,
+        idempotency_key,
         owner_user_id: userId,
         next_retry_at: null,
         base_version: baseVersion,
@@ -186,13 +195,15 @@ export class GenericWebRepository<T extends BaseSyncEntity> implements IBaseRepo
     });
   }
 
-  async markSynced(id: string, version: number, ownerUserId?: string): Promise<void> {
+  async markSynced(id: string, version: number, ownerUserId: string): Promise<void> {
+    const userId = requireOwnerUserId(ownerUserId);
     const validatedTable = assertSupportedEntityType(this.entityType);
-    const db = ownerUserId ? getDbForUser(ownerUserId) : getActiveDb();
+    const db = getDbForUser(userId);
     const table = this.getTable(db, validatedTable);
     const existing = await table.get(id);
-    if (existing && existing.version === version) {
+    if (existing) {
       await table.update(id, {
+        version: Math.max(Number(existing.version ?? 1), version),
         sync_status: 'synced',
         last_synced_at: new Date().toISOString(),
       } as any);

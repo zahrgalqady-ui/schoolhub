@@ -1,4 +1,8 @@
-export const CLIENT_SCHEMA_VERSION = 3;
+/**
+ * Version of the serialized operation payload contract sent to the server.
+ * Intentionally decoupled from the Dexie local IndexedDB schema version (`DEXIE_DB_VERSION`).
+ */
+export const CLIENT_SCHEMA_VERSION = 1;
 
 export type SyncStatus = 'synced' | 'pending' | 'syncing' | 'failed' | 'conflict';
 
@@ -9,6 +13,32 @@ export class UnsupportedEntityError extends Error {
     super(`Unsupported sync entity type: "${entityType}". No local table mapping exists.`);
     this.name = 'UnsupportedEntityError';
     this.entityType = entityType;
+  }
+}
+
+/**
+ * Thrown exclusively by `SyncTransport` implementations for real connectivity
+ * failures or request timeouts. Internal programming errors (including plain
+ * `TypeError`) must NOT be thrown as `NetworkError`.
+ */
+export class NetworkError extends Error {
+  constructor(message: string = 'Network connectivity failure', options?: { cause?: unknown }) {
+    super(message);
+    this.name = 'NetworkError';
+    if (options && 'cause' in options) {
+      (this as Error & { cause?: unknown }).cause = options.cause;
+    }
+  }
+}
+
+/**
+ * Thrown when the remote server violates the sync protocol (for example,
+ * returning the same `nextCursor` while `hasMore: true`).
+ */
+export class SyncProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SyncProtocolError';
   }
 }
 
@@ -25,10 +55,15 @@ export interface BaseSyncEntity {
 
 export type OperationType = 'INSERT' | 'UPDATE' | 'DELETE';
 
+export type SyncQueueStatus = 'pending' | 'processing' | 'failed' | 'blocked';
+
 /**
  * Sync queue item stored durably in the user's local database.
- * Note: Acknowledged operations are deleted from the queue rather than kept
- * with a `completed` status; only active lifecycle states exist here.
+ * - Acknowledged operations are deleted from the queue (no `completed` status).
+ * - Optimistic locking rule: the server MUST reject a push with `status: 'conflict'`
+ *   when `base_version` does not match the current server row version.
+ * - `idempotency_key` is a documented alias always set equal to `operation_id`
+ *   in a single helper (`GenericWebRepository` / queue creation).
  */
 export interface SyncQueueItem {
   operation_id: string;
@@ -42,13 +77,17 @@ export interface SyncQueueItem {
   base_payload?: string | null;
   created_at: string;
   retry_count: number;
-  status: 'pending' | 'processing' | 'failed';
+  status: SyncQueueStatus;
+  /** ISO timestamp recorded when an op transitions to `processing` (stale-lock detection). */
+  processing_started_at?: string | null;
   error_message?: string | null;
-  /** Alias derived from `operation_id` (single canonical operation identity). */
+  /** Documented alias derived strictly from `operation_id` (canonical operation identity). */
   idempotency_key: string;
   owner_user_id: string;
   next_retry_at?: string | null;
+  /** Server version this operation expects to mutate; server rejects mismatch with `conflict`. */
   base_version?: number | null;
+  /** Operation payload contract version (decoupled from Dexie DB version). */
   client_schema_version: number;
 }
 
@@ -82,6 +121,8 @@ export interface SyncConflictRecord {
   status: 'unresolved' | 'resolved_local' | 'resolved_remote' | 'resolved_merged';
   created_at: string;
   resolved_at?: string | null;
+  resolved_payload?: string | null;
+  resolved_by?: 'user' | 'auto' | null;
 }
 
 export interface OutboundPushResult {
@@ -92,6 +133,8 @@ export interface OutboundPushResult {
   code?: string;
   /** Optional conflict reason provided by the server. */
   reason?: SyncConflictRecord['reason'];
+  /** Minimum delay in ms before next retry (e.g. from HTTP 429 `Retry-After`). */
+  retry_after_ms?: number;
   serverRecord?: Record<string, unknown> & { id: string; version?: number; deleted_at?: string | null };
   errorMessage?: string;
 }
@@ -105,6 +148,11 @@ export interface InboundPullPage {
   serverTime?: string;
 }
 
+/**
+ * Transport contract implemented by the network adapter.
+ * Implementations MUST throw `NetworkError` ONLY for connectivity failures or timeouts.
+ * All other thrown errors are treated as fatal internal programming errors.
+ */
 export interface SyncTransport {
   pushOperation(userId: string, item: SyncQueueItem): Promise<OutboundPushResult>;
   pullChanges(
@@ -128,7 +176,7 @@ export interface IBaseRepository<T extends BaseSyncEntity> {
     ownerUserId: string,
   ): Promise<T>;
   remove(id: string, ownerUserId: string): Promise<void>;
-  markSynced(id: string, version: number, ownerUserId?: string): Promise<void>;
+  markSynced(id: string, version: number, ownerUserId: string): Promise<void>;
 }
 
 export interface IDatabaseAdapter {

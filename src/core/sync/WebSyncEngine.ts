@@ -1,5 +1,8 @@
 import type { Table } from 'dexie';
 import {
+  CLIENT_SCHEMA_VERSION,
+  NetworkError,
+  SyncProtocolError,
   UnsupportedEntityError,
   type OutboundPushResult,
   type SyncConflictRecord,
@@ -7,6 +10,7 @@ import {
   type SyncTransport,
 } from '../contracts.ts';
 import {
+  allocateNextQueueSeq,
   assertSupportedEntityType,
   deleteDbForUser,
   ENTITY_TABLE_MAP,
@@ -15,7 +19,18 @@ import {
   type SchoolHubDexieDatabase,
 } from '../database/webDb.ts';
 import { conflictResolver } from './ConflictResolver.ts';
-import { syncOutboxManager } from './SyncOutboxManager.ts';
+import {
+  coalesceQueuedEntityOperations,
+  DEFAULT_STALE_PROCESSING_THRESHOLD_MS,
+  syncOutboxManager,
+} from './SyncOutboxManager.ts';
+
+const MAX_FULL_SYNC_PAGES = 10_000;
+const OFFLINE_BASE_BACKOFF_MS = 1000;
+const OFFLINE_MAX_BACKOFF_MS = 60_000;
+const SYNC_LEASE_META_KEY = 'sync_run_lock';
+const DEFAULT_LEASE_MS = 30_000;
+const BROADCAST_CHANNEL_NAME = 'schoolhub-sync-events';
 
 export interface OutboundSyncSummary {
   attempted: number;
@@ -50,7 +65,12 @@ export interface WebSyncEngineOptions {
   maxPagesPerRun?: number;
   baseBackoffMs?: number;
   maxRetries?: number;
+  staleProcessingThresholdMs?: number;
+  leaseDurationMs?: number;
   isOnline?: () => boolean;
+  scheduleRetry?: (fn: () => void, delayMs: number) => unknown;
+  cancelScheduledRetry?: (handle: unknown) => void;
+  jitterFn?: () => number;
 }
 
 function makeCursorKey(userId: string, entityType: string): string {
@@ -62,23 +82,6 @@ function defaultIsOnline(): boolean {
     return navigator.onLine;
   }
   return true;
-}
-
-function isNetworkError(error: unknown): boolean {
-  if (!error) return false;
-  if (error instanceof TypeError) return true;
-  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  return (
-    msg.includes('network') ||
-    msg.includes('fetch') ||
-    msg.includes('timeout') ||
-    msg.includes('timed out') ||
-    msg.includes('offline') ||
-    msg.includes('econnreset') ||
-    msg.includes('econnrefused') ||
-    msg.includes('enotfound') ||
-    msg.includes('failed to fetch')
-  );
 }
 
 function parseJsonSafe(raw: string | null | undefined): Record<string, unknown> | null {
@@ -97,11 +100,21 @@ export class WebSyncEngine {
   private readonly maxPagesPerRun: number;
   private readonly baseBackoffMs: number;
   private readonly maxRetries: number;
+  private readonly staleProcessingThresholdMs: number;
+  private readonly leaseDurationMs: number;
   private readonly isOnlineFn: () => boolean;
+  private readonly scheduleRetryFn: (fn: () => void, delayMs: number) => unknown;
+  private readonly cancelScheduledRetryFn: (handle: unknown) => void;
+  private readonly jitterFn: () => number;
+  private readonly engineInstanceId: string;
+
   private activeUserId: string | null = null;
   private syncEpoch = 0;
   private runChain: Promise<void> = Promise.resolve();
   private onlineListener: (() => void) | null = null;
+  private offlineRetryAttempt = 0;
+  private offlineRetryTimer: unknown = null;
+  private broadcastChannel: BroadcastChannel | null = null;
 
   constructor(transport: SyncTransport, options?: WebSyncEngineOptions) {
     this.transport = transport;
@@ -109,15 +122,27 @@ export class WebSyncEngine {
     this.maxPagesPerRun = options?.maxPagesPerRun ?? 20;
     this.baseBackoffMs = options?.baseBackoffMs ?? 1000;
     this.maxRetries = options?.maxRetries ?? 5;
+    this.staleProcessingThresholdMs =
+      options?.staleProcessingThresholdMs ?? DEFAULT_STALE_PROCESSING_THRESHOLD_MS;
+    this.leaseDurationMs = options?.leaseDurationMs ?? DEFAULT_LEASE_MS;
     this.isOnlineFn = options?.isOnline ?? defaultIsOnline;
+    this.scheduleRetryFn = options?.scheduleRetry ?? ((fn, ms) => setTimeout(fn, ms));
+    this.cancelScheduledRetryFn =
+      options?.cancelScheduledRetry ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.jitterFn = options?.jitterFn ?? (() => Math.random());
+    this.engineInstanceId = crypto.randomUUID();
   }
 
   /**
-   * Serializes sync runs through a promise-based mutex so `runOutboundSync`,
-   * `runInboundSync`, and `performFullSyncRecovery` never execute concurrently.
+   * Serializes sync runs both in-process (promise mutex) and across tabs
+   * (Web Locks API when available, falling back to a lease record in `sync_meta`).
    */
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.runChain.then(fn, fn);
+    const execute = async (): Promise<T> => {
+      const userId = this.activeUserId;
+      return this.withCrossTabLock(userId, fn);
+    };
+    const next = this.runChain.then(execute, execute);
     this.runChain = next.then(
       () => undefined,
       () => undefined,
@@ -125,88 +150,246 @@ export class WebSyncEngine {
     return next;
   }
 
+  private async withCrossTabLock<T>(userId: string | null, fn: () => Promise<T>): Promise<T> {
+    const lockName = `schoolhub-sync-${userId ?? 'neutral'}`;
+
+    // Prefer Web Locks API in browsers
+    if (
+      typeof navigator !== 'undefined' &&
+      'locks' in navigator &&
+      typeof navigator.locks?.request === 'function'
+    ) {
+      return (await navigator.locks.request(lockName, { mode: 'exclusive' }, () => fn())) as T;
+    }
+
+    // Fallback: durable lease in `sync_meta` (works across multiple engine instances / Node tests)
+    if (!userId) {
+      return await fn();
+    }
+
+    const db = getDbForUser(userId);
+    const acquired = await this.acquireMetaLease(db);
+    if (!acquired) {
+      // Wait briefly and retry lease acquisition until acquired or expired
+      const maxWaitMs = 5000;
+      const start = Date.now();
+      while (!(await this.acquireMetaLease(db))) {
+        if (Date.now() - start > maxWaitMs) {
+          throw new Error(`Timed out waiting for cross-tab sync lock "${lockName}".`);
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      await this.releaseMetaLease(db);
+    }
+  }
+
+  private async acquireMetaLease(db: SchoolHubDexieDatabase): Promise<boolean> {
+    return await db.transaction('rw', db.sync_meta, async () => {
+      const existing = await db.sync_meta.get(SYNC_LEASE_META_KEY);
+      const nowMs = Date.now();
+      if (existing && typeof existing.value === 'string') {
+        const parsed = parseJsonSafe(existing.value);
+        const owner = typeof parsed?.owner === 'string' ? parsed.owner : '';
+        const expiresAt = typeof parsed?.expiresAt === 'number' ? parsed.expiresAt : 0;
+        if (owner && owner !== this.engineInstanceId && expiresAt > nowMs) {
+          return false;
+        }
+      }
+      await db.sync_meta.put({
+        key: SYNC_LEASE_META_KEY,
+        value: JSON.stringify({
+          owner: this.engineInstanceId,
+          expiresAt: nowMs + this.leaseDurationMs,
+        }),
+      });
+      return true;
+    });
+  }
+
+  private async releaseMetaLease(db: SchoolHubDexieDatabase): Promise<void> {
+    try {
+      await db.transaction('rw', db.sync_meta, async () => {
+        const existing = await db.sync_meta.get(SYNC_LEASE_META_KEY);
+        if (existing && typeof existing.value === 'string') {
+          const parsed = parseJsonSafe(existing.value);
+          if (parsed?.owner === this.engineInstanceId) {
+            await db.sync_meta.delete(SYNC_LEASE_META_KEY);
+          }
+        }
+      });
+    } catch (err) {
+      // Log without masking the primary sync outcome
+      console.error('[WebSyncEngine] Failed to release cross-tab lease:', err);
+    }
+  }
+
+  private broadcastSyncEvent(type: 'outbound_complete' | 'inbound_complete' | 'conflict_resolved'): void {
+    if (typeof BroadcastChannel === 'undefined') {
+      return;
+    }
+    try {
+      if (!this.broadcastChannel) {
+        this.broadcastChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      }
+      this.broadcastChannel.postMessage({
+        type,
+        userId: this.activeUserId,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('[WebSyncEngine] BroadcastChannel notification failed:', err);
+    }
+  }
+
+  private clearOfflineRetryTimer(): void {
+    if (this.offlineRetryTimer !== null) {
+      this.cancelScheduledRetryFn(this.offlineRetryTimer);
+      this.offlineRetryTimer = null;
+    }
+  }
+
+  private scheduleOfflineRetry(): void {
+    if (this.offlineRetryTimer !== null || !this.activeUserId) {
+      return;
+    }
+    this.offlineRetryAttempt += 1;
+    const rawDelay = Math.min(
+      OFFLINE_BASE_BACKOFF_MS * Math.pow(2, Math.max(0, this.offlineRetryAttempt - 1)),
+      OFFLINE_MAX_BACKOFF_MS,
+    );
+    const rand = Math.max(0, Math.min(1, this.jitterFn()));
+    const delayMs = Math.min(Math.round(rawDelay * (0.8 + rand * 0.4)), OFFLINE_MAX_BACKOFF_MS);
+    const scheduledEpoch = this.syncEpoch;
+
+    this.offlineRetryTimer = this.scheduleRetryFn(() => {
+      this.offlineRetryTimer = null;
+      if (this.syncEpoch !== scheduledEpoch || !this.activeUserId) {
+        return;
+      }
+      this.runOutboundSync().catch((err) => {
+        console.error('[WebSyncEngine] Offline retry sync failed:', err);
+      });
+    }, delayMs);
+  }
+
   /**
-   * Attaches browser `online` listener to automatically resume outbound sync
-   * after connectivity returns. Safe to call in Node.js (no-op when `window` is undefined).
+   * Attaches browser `online` listener to automatically resume outbound sync.
+   * Safe to call in Node.js (no-op when `window` is undefined).
    */
   startAutoSyncListeners(): void {
     if (typeof window === 'undefined' || this.onlineListener) {
       return;
     }
     this.onlineListener = () => {
+      this.clearOfflineRetryTimer();
+      this.offlineRetryAttempt = 0;
       if (this.activeUserId) {
-        void this.runOutboundSync();
+        this.runOutboundSync().catch((err) => {
+          console.error('[WebSyncEngine] Auto-sync on online event failed:', err);
+        });
       }
     };
     window.addEventListener('online', this.onlineListener);
   }
 
   stopAutoSyncListeners(): void {
-    if (typeof window === 'undefined' || !this.onlineListener) {
-      return;
+    this.clearOfflineRetryTimer();
+    if (typeof window !== 'undefined' && this.onlineListener) {
+      window.removeEventListener('online', this.onlineListener);
+      this.onlineListener = null;
     }
-    window.removeEventListener('online', this.onlineListener);
-    this.onlineListener = null;
+    if (this.broadcastChannel) {
+      this.broadcastChannel.close();
+      this.broadcastChannel = null;
+    }
   }
 
   /**
    * Switches the authoritative authenticated identity for synchronization.
-   * - Opens the user's isolated Dexie database (`schoolhub_<userId>`), or the
-   *   neutral DB when `userId` is `null`.
-   * - Increments `syncEpoch` so any in-flight work from a previous account stops.
-   * - Resets any stuck `processing` operations for BOTH the previous user and
-   *   the newly authenticated user (crash/restart recovery — A1).
+   * - Opens the user's isolated Dexie database (`schoolhub_<userId>`), or neutral DB when `null`.
+   * - Increments `syncEpoch` so in-flight work from the previous account stops.
+   * - Cancels any pending offline retry timer for the previous account.
+   * - Resets only STALE `processing` operations (older than `staleProcessingThresholdMs`,
+   *   default 2 minutes) so a live second tab's operations are never stolen (R5).
    */
   async setAuthenticatedUser(userId: string | null): Promise<void> {
     const previous = this.activeUserId;
     const normalized = userId?.trim() || null;
 
     if (previous !== normalized) {
+      this.clearOfflineRetryTimer();
+      this.offlineRetryAttempt = 0;
       this.syncEpoch += 1;
       this.activeUserId = normalized;
     }
 
     if (previous && previous !== normalized) {
-      await syncOutboxManager.pauseProcessingOperationsForUser(previous);
+      await syncOutboxManager.pauseProcessingOperationsForUser(previous, {
+        staleThresholdMs: this.staleProcessingThresholdMs,
+      });
     }
 
     const db = setActiveDbUser(normalized);
     await db.open();
 
     if (normalized) {
-      await syncOutboxManager.pauseProcessingOperationsForUser(normalized);
+      await syncOutboxManager.pauseProcessingOperationsForUser(normalized, {
+        staleThresholdMs: this.staleProcessingThresholdMs,
+      });
     }
   }
 
   /**
-   * Logs out the current user safely (A9):
-   * - If the user has unsent operations (`pending`, `processing`, or `failed`),
-   *   preserves the user's database and returns `{ unsentCount, cleared: false }`
-   *   so the UI can warn before discarding data.
-   * - Otherwise deletes the user's local database and switches to neutral DB.
+   * R10: Logs out the user through the serialized runner.
+   * - Without `force`, if any unsent ops exist (`pending`, `processing`, `failed`, or `blocked`),
+   *   preserves the DB and returns `{ unsentCount, cleared: false }` so UI can warn.
+   * - With `force: true` (after user confirmed warning), deletes the user's local database.
    */
-  async logout(userId?: string): Promise<LogoutResult> {
-    const targetUser = (userId ?? this.activeUserId)?.trim() || null;
-    if (!targetUser) {
-      await this.setAuthenticatedUser(null);
-      return { unsentCount: 0, cleared: true };
-    }
+  async logout(
+    userIdOrOptions?: string | { userId?: string; force?: boolean },
+    maybeOptions?: { force?: boolean },
+  ): Promise<LogoutResult> {
+    const targetArg = typeof userIdOrOptions === 'string' ? userIdOrOptions : userIdOrOptions?.userId;
+    const force =
+      typeof userIdOrOptions === 'object' && userIdOrOptions !== null
+        ? Boolean(userIdOrOptions.force)
+        : Boolean(maybeOptions?.force);
 
-    const stats = await syncOutboxManager.getQueueStats(targetUser);
-    const unsentCount = stats.pending + stats.processing + stats.failed;
+    return this.runSerialized(async () => {
+      const targetUser = (targetArg ?? this.activeUserId)?.trim() || null;
+      if (!targetUser) {
+        await this.setAuthenticatedUser(null);
+        return { unsentCount: 0, cleared: true };
+      }
 
-    if (this.activeUserId === targetUser) {
-      this.syncEpoch += 1;
-      this.activeUserId = null;
-      setActiveDbUser(null);
-    }
+      const stats = await syncOutboxManager.getQueueStats(targetUser);
+      const unsentCount = stats.pending + stats.processing + stats.failed + stats.blocked;
 
-    if (unsentCount > 0) {
-      return { unsentCount, cleared: false };
-    }
+      if (unsentCount > 0 && !force) {
+        if (this.activeUserId === targetUser) {
+          this.clearOfflineRetryTimer();
+          this.syncEpoch += 1;
+          this.activeUserId = null;
+          setActiveDbUser(null);
+        }
+        return { unsentCount, cleared: false };
+      }
 
-    await deleteDbForUser(targetUser);
-    return { unsentCount: 0, cleared: true };
+      if (this.activeUserId === targetUser) {
+        this.clearOfflineRetryTimer();
+        this.syncEpoch += 1;
+        this.activeUserId = null;
+        setActiveDbUser(null);
+      }
+
+      await deleteDbForUser(targetUser);
+      return { unsentCount, cleared: true };
+    });
   }
 
   getActiveUserId(): string | null {
@@ -215,7 +398,6 @@ export class WebSyncEngine {
 
   /**
    * Phase 3.3 — Outbound Synchronization
-   * Serialized via mutex; pushes ready operations strictly owned by active user.
    */
   async runOutboundSync(nowIso: string = new Date().toISOString()): Promise<OutboundSyncSummary> {
     return this.runSerialized(() => this.runOutboundSyncInternal(nowIso));
@@ -241,6 +423,7 @@ export class WebSyncEngine {
 
     if (!this.isOnlineFn()) {
       summary.pausedOffline = true;
+      this.scheduleOfflineRetry();
       return summary;
     }
 
@@ -255,15 +438,15 @@ export class WebSyncEngine {
 
       if (!this.isOnlineFn()) {
         summary.pausedOffline = true;
+        this.scheduleOfflineRetry();
         break;
       }
 
-      // Defensive double-check: never push an operation owned by another account
       if (item.owner_user_id !== userId) {
         continue;
       }
 
-      // Compare-and-set transition (`pending` -> `processing`); skip if claimed elsewhere
+      // CAS `pending` -> `processing` with `processing_started_at`
       const claimed = await syncOutboxManager.markProcessing(item.operation_id, userId);
       if (!claimed) {
         continue;
@@ -275,24 +458,22 @@ export class WebSyncEngine {
       try {
         pushResult = await this.transport.pushOperation(userId, item);
       } catch (err) {
-        if (!this.isOnlineFn() || isNetworkError(err)) {
-          // Offline / network failure: do NOT consume retries, stop loop and wait for online
+        // R2: ONLY real `NetworkError` or `!isOnline()` is treated as offline.
+        if (err instanceof NetworkError || !this.isOnlineFn()) {
           await syncOutboxManager.resetToPending(item.operation_id, 'offline', userId);
           summary.pausedOffline = true;
+          this.scheduleOfflineRetry();
           break;
         }
-        const message = err instanceof Error ? err.message : 'Unexpected sync error';
-        const outcome = await syncOutboxManager.markFailed(item.operation_id, message, {
-          baseBackoffMs: this.baseBackoffMs,
-          maxRetries: this.maxRetries,
+        // Any other exception is an internal error -> permanent failed (never hidden as offline)
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('[WebSyncEngine] Internal error during pushOperation:', err);
+        await syncOutboxManager.markFailed(item.operation_id, message, {
+          fatal: true,
           userId,
         });
-        if (outcome.status === 'failed') {
-          await this.markEntityStatus(userId, item.entity_type, item.entity_id, 'failed');
-          summary.failed += 1;
-        } else {
-          summary.retried += 1;
-        }
+        await this.markEntityStatus(userId, item.entity_type, item.entity_id, 'failed');
+        summary.failed += 1;
         continue;
       }
 
@@ -304,7 +485,16 @@ export class WebSyncEngine {
       }
 
       if (pushResult.status === 'ok') {
-        await this.acknowledgeOutboundSuccess(userId, item, pushResult.serverRecord);
+        // R3: Wrap local ack in try/catch so storage errors reset to pending cleanly
+        try {
+          await this.acknowledgeOutboundSuccess(userId, item, pushResult.serverRecord);
+        } catch (ackErr) {
+          const ackMessage = ackErr instanceof Error ? ackErr.message : String(ackErr);
+          console.error('[WebSyncEngine] Local acknowledgement failed after server success:', ackErr);
+          await syncOutboxManager.resetToPending(item.operation_id, ackMessage, userId);
+          summary.retried += 1;
+          break;
+        }
         summary.synced += 1;
         if (pushResult.replayed) {
           summary.replayed += 1;
@@ -313,7 +503,6 @@ export class WebSyncEngine {
       }
 
       if (pushResult.status === 'unauthorized') {
-        // Session expired: preserve pending operation intact and pause sync
         await syncOutboxManager.resetToPending(
           item.operation_id,
           pushResult.errorMessage ?? 'Session expired',
@@ -324,16 +513,12 @@ export class WebSyncEngine {
       }
 
       if (pushResult.status === 'conflict') {
-        await this.recordConflict(
+        // R1: Record/update deduplicated conflict AND block all queued ops for this entity
+        await this.recordConflictAndBlock(
           userId,
           item,
           pushResult.serverRecord ?? null,
           pushResult.reason ?? 'idempotency_conflict',
-        );
-        await syncOutboxManager.markFailed(
-          item.operation_id,
-          pushResult.code ?? pushResult.errorMessage ?? 'Conflict detected during synchronization',
-          { fatal: true, userId },
         );
         summary.conflicts += 1;
         continue;
@@ -361,14 +546,16 @@ export class WebSyncEngine {
         continue;
       }
 
-      // retryable_error (5xx / 429)
+      // retryable_error (5xx / 429) — respect server-supplied retry_after_ms (R2)
       const outcome = await syncOutboxManager.markFailed(
         item.operation_id,
         pushResult.errorMessage ?? 'Transient server error',
         {
           baseBackoffMs: this.baseBackoffMs,
           maxRetries: this.maxRetries,
+          retryAfterMs: pushResult.retry_after_ms,
           userId,
+          jitterFn: this.jitterFn,
         },
       );
       if (outcome.status === 'failed') {
@@ -379,12 +566,17 @@ export class WebSyncEngine {
       }
     }
 
+    if (!summary.pausedOffline && (summary.synced > 0 || summary.conflicts > 0)) {
+      this.offlineRetryAttempt = 0;
+      this.clearOfflineRetryTimer();
+      this.broadcastSyncEvent('outbound_complete');
+    }
+
     return summary;
   }
 
   /**
    * Phase 3.4 — Incremental Inbound Synchronization with Pagination & Tombstones.
-   * Serialized via mutex; throws `UnsupportedEntityError` for unmapped entities.
    */
   async runInboundSync(
     entityType: string,
@@ -409,7 +601,6 @@ export class WebSyncEngine {
       cursor: null,
     };
 
-    // B1: Fail loudly for unknown entity types
     const tableName = assertSupportedEntityType(entityType);
 
     const userId = this.activeUserId;
@@ -424,13 +615,13 @@ export class WebSyncEngine {
       ? undefined
       : await db.sync_cursors.get(cursorKey);
 
-    // Treat cursor as an opaque string (`updated_at|id`)
     let cursor: string | null = existingCursorRow?.cursor ?? null;
     summary.cursor = cursor;
 
     const table = db[tableName] as unknown as Table<Record<string, unknown>, string>;
     const seenIds = options?.removeMissingAfterFullSync ? new Set<string>() : null;
-    const maxPages = options?.unlimitedPages ? Number.POSITIVE_INFINITY : this.maxPagesPerRun;
+    // R8: Hard safety cap even in unlimitedPages mode
+    const maxPages = options?.unlimitedPages ? MAX_FULL_SYNC_PAGES : this.maxPagesPerRun;
     let completedAllPages = false;
 
     for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
@@ -438,6 +629,7 @@ export class WebSyncEngine {
         break;
       }
 
+      const previousCursor = cursor;
       const page = await this.transport.pullChanges(userId, entityType, cursor, this.pageSize);
       summary.pagesFetched += 1;
 
@@ -445,7 +637,15 @@ export class WebSyncEngine {
         break;
       }
 
-      // Prefer serverTime over device clock when persisting sync metadata (B8)
+      // R8: Abort with SyncProtocolError if server loops the same nextCursor with hasMore=true
+      if (page.hasMore && page.nextCursor === previousCursor) {
+        throw new SyncProtocolError(
+          `Inbound sync for "${entityType}" stalled: server returned unchanged cursor "${String(
+            page.nextCursor,
+          )}" while hasMore=true.`,
+        );
+      }
+
       const syncTimestamp = page.serverTime ?? new Date().toISOString();
 
       await db.transaction(
@@ -463,7 +663,6 @@ export class WebSyncEngine {
               .equals([entityType, remoteRecord.id])
               .sortBy('seq');
 
-            // A6: Protect any record with non-synced status OR queued operations
             const hasLocalChanges =
               Boolean(localRecord && localRecord.sync_status !== 'synced') ||
               queuedForEntity.length > 0;
@@ -495,8 +694,29 @@ export class WebSyncEngine {
                 baseSnapshot,
               );
 
+              // R7: Deleted on both sides -> no conflict, apply tombstone and drop queue
+              if (resolution.bothDeleted) {
+                for (const op of queuedForEntity) {
+                  await db.sync_queue.delete(op.operation_id);
+                }
+                await table.put({
+                  ...remoteRecord,
+                  version: Math.max(
+                    Number(localRecord.version ?? 1),
+                    Number(remoteRecord.version ?? 1),
+                  ),
+                  sync_status: 'synced',
+                  last_synced_at: syncTimestamp,
+                  device_id: String(remoteRecord.device_id ?? 'server-sync'),
+                });
+                summary.tombstonesApplied += 1;
+                summary.applied += 1;
+                continue;
+              }
+
               if (resolution.action === 'manual') {
-                await this.persistConflictRecord(
+                // R1: Deduplicate unresolved conflict AND block all queued ops for this entity
+                await this.upsertConflictRecord(
                   db,
                   userId,
                   entityType,
@@ -508,6 +728,12 @@ export class WebSyncEngine {
                   resolution.reason,
                   'unresolved',
                 );
+                for (const op of queuedForEntity) {
+                  await db.sync_queue.update(op.operation_id, {
+                    status: 'blocked',
+                    processing_started_at: null,
+                  });
+                }
                 await table.update(remoteRecord.id, { sync_status: 'conflict' });
                 summary.conflictsRecorded += 1;
                 summary.skippedPendingLocal += 1;
@@ -515,8 +741,8 @@ export class WebSyncEngine {
               }
 
               if (resolution.action === 'remote') {
-                // A8: Never silently discard unsent local edits on server_wins
-                await this.persistConflictRecord(
+                // Audit server_wins overwrite and clear obsolete queue items
+                await this.upsertConflictRecord(
                   db,
                   userId,
                   entityType,
@@ -531,14 +757,16 @@ export class WebSyncEngine {
                 summary.conflictsRecorded += 1;
                 summary.resolvedRemoteConflicts += 1;
 
-                // Remove obsolete queued operations for this entity
                 for (const obsolete of queuedForEntity) {
                   await db.sync_queue.delete(obsolete.operation_id);
                 }
 
                 await table.put({
                   ...remoteRecord,
-                  version: Number(remoteRecord.version ?? 1),
+                  version: Math.max(
+                    Number(localRecord.version ?? 1),
+                    Number(remoteRecord.version ?? 1),
+                  ),
                   sync_status: 'synced',
                   last_synced_at: syncTimestamp,
                   device_id: String(remoteRecord.device_id ?? 'server-sync'),
@@ -551,28 +779,30 @@ export class WebSyncEngine {
               }
 
               if (resolution.action === 'merged') {
+                const mergedVersion = Math.max(
+                  Number(localRecord.version ?? 1),
+                  Number(remoteRecord.version ?? 1),
+                );
                 const mergedRecord = {
                   ...resolution.resolved,
+                  version: mergedVersion,
                   sync_status: 'pending',
                   last_synced_at: syncTimestamp,
                 };
                 await table.put(mergedRecord);
 
-                // A7: Rewrite queued operation payload and base_version so stale payload is never sent
-                if (queuedForEntity.length > 0) {
-                  const remoteVersion = Number(remoteRecord.version ?? 1);
-                  const latestQueued = queuedForEntity[queuedForEntity.length - 1];
-                  await db.sync_queue.update(latestQueued.operation_id, {
-                    payload: JSON.stringify(mergedRecord),
-                    base_version: remoteVersion,
-                    base_payload: JSON.stringify(remoteRecord),
-                  });
-                }
+                // R4: Coalesce all queued ops into ONE operation with the merged payload
+                await coalesceQueuedEntityOperations(
+                  db,
+                  queuedForEntity,
+                  mergedRecord,
+                  Number(remoteRecord.version ?? 1),
+                  remoteRecord,
+                );
                 summary.applied += 1;
                 continue;
               }
 
-              // action === 'local'
               summary.skippedPendingLocal += 1;
               continue;
             }
@@ -580,7 +810,10 @@ export class WebSyncEngine {
             // No local unsent changes: apply remote record or tombstone directly
             await table.put({
               ...remoteRecord,
-              version: Number(remoteRecord.version ?? 1),
+              version: Math.max(
+                Number(localRecord?.version ?? 1),
+                Number(remoteRecord.version ?? 1),
+              ),
               sync_status: 'synced',
               last_synced_at: syncTimestamp,
               device_id: String(remoteRecord.device_id ?? 'server-sync'),
@@ -614,8 +847,6 @@ export class WebSyncEngine {
       }
     }
 
-    // B5: After full sync completes all pages, remove local records missing from server
-    // ONLY if they have no unsent local changes.
     if (
       completedAllPages &&
       seenIds &&
@@ -639,12 +870,16 @@ export class WebSyncEngine {
       });
     }
 
+    if (summary.applied > 0 || summary.conflictsRecorded > 0 || summary.removedLocally > 0) {
+      this.broadcastSyncEvent('inbound_complete');
+    }
+
     return summary;
   }
 
   /**
-   * B5: Resets cursor and performs a full synchronization recovery across ALL pages,
-   * removing locally synced records that were hard-deleted on the server.
+   * Resets cursor and performs a full synchronization recovery across ALL pages
+   * (capped by `MAX_FULL_SYNC_PAGES` and protected by cursor-stall detection).
    */
   async performFullSyncRecovery(entityType: string): Promise<InboundSyncSummary> {
     assertSupportedEntityType(entityType);
@@ -659,6 +894,202 @@ export class WebSyncEngine {
         unlimitedPages: true,
         removeMissingAfterFullSync: true,
       });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // R1: User conflict resolution API (serialized through mutex/lock)
+  // ------------------------------------------------------------------
+
+  async resolveConflictKeepLocal(userId: string, conflictId: string): Promise<boolean> {
+    return this.runSerialized(async () => {
+      const db = getDbForUser(userId);
+      const conflict = await db.sync_conflicts.get(conflictId);
+      if (!conflict || conflict.user_id !== userId || conflict.status !== 'unresolved') {
+        return false;
+      }
+
+      const tableName = assertSupportedEntityType(conflict.entity_type);
+      const table = db[tableName] as unknown as Table<Record<string, unknown>, string>;
+      const remotePayload = parseJsonSafe(conflict.remote_payload) ?? {};
+      const localPayload = parseJsonSafe(conflict.local_payload) ?? {};
+      const remoteVersion = Number(remotePayload.version ?? conflict.remote_version ?? 1);
+      const now = new Date().toISOString();
+
+      await db.transaction('rw', [table, db.sync_queue, db.sync_conflicts], async () => {
+        const queuedOps = await db.sync_queue
+          .where('[entity_type+entity_id]')
+          .equals([conflict.entity_type, conflict.entity_id])
+          .sortBy('seq');
+
+        for (const op of queuedOps) {
+          await db.sync_queue.update(op.operation_id, {
+            status: 'pending',
+            processing_started_at: null,
+            base_version: remoteVersion,
+            base_payload: conflict.remote_payload,
+            error_message: null,
+          });
+        }
+
+        const existing = await table.get(conflict.entity_id);
+        if (existing) {
+          await table.update(conflict.entity_id, {
+            sync_status: 'pending',
+            version: Math.max(Number(existing.version ?? 1), remoteVersion),
+          });
+        }
+
+        await db.sync_conflicts.update(conflictId, {
+          status: 'resolved_local',
+          resolved_payload: JSON.stringify(localPayload),
+          resolved_by: 'user',
+          resolved_at: now,
+        });
+      });
+
+      this.broadcastSyncEvent('conflict_resolved');
+      return true;
+    });
+  }
+
+  async resolveConflictKeepRemote(userId: string, conflictId: string): Promise<boolean> {
+    return this.runSerialized(async () => {
+      const db = getDbForUser(userId);
+      const conflict = await db.sync_conflicts.get(conflictId);
+      if (!conflict || conflict.user_id !== userId || conflict.status !== 'unresolved') {
+        return false;
+      }
+
+      const tableName = assertSupportedEntityType(conflict.entity_type);
+      const table = db[tableName] as unknown as Table<Record<string, unknown>, string>;
+      const remotePayload = parseJsonSafe(conflict.remote_payload) ?? {};
+      const now = new Date().toISOString();
+
+      await db.transaction('rw', [table, db.sync_queue, db.sync_conflicts], async () => {
+        const queuedOps = await db.sync_queue
+          .where('[entity_type+entity_id]')
+          .equals([conflict.entity_type, conflict.entity_id])
+          .toArray();
+        for (const op of queuedOps) {
+          await db.sync_queue.delete(op.operation_id);
+        }
+
+        const existing = await table.get(conflict.entity_id);
+        await table.put({
+          ...remotePayload,
+          id: conflict.entity_id,
+          version: Math.max(
+            Number(existing?.version ?? 1),
+            Number(remotePayload.version ?? conflict.remote_version ?? 1),
+          ),
+          sync_status: 'synced',
+          last_synced_at: now,
+          device_id: String(remotePayload.device_id ?? 'server-sync'),
+        });
+
+        await db.sync_conflicts.update(conflictId, {
+          status: 'resolved_remote',
+          resolved_payload: conflict.remote_payload,
+          resolved_by: 'user',
+          resolved_at: now,
+        });
+      });
+
+      this.broadcastSyncEvent('conflict_resolved');
+      return true;
+    });
+  }
+
+  async resolveConflictMerged(
+    userId: string,
+    conflictId: string,
+    mergedPayload: Record<string, unknown>,
+  ): Promise<boolean> {
+    return this.runSerialized(async () => {
+      const db = getDbForUser(userId);
+      const conflict = await db.sync_conflicts.get(conflictId);
+      if (!conflict || conflict.user_id !== userId || conflict.status !== 'unresolved') {
+        return false;
+      }
+
+      const tableName = assertSupportedEntityType(conflict.entity_type);
+      const table = db[tableName] as unknown as Table<Record<string, unknown>, string>;
+      const remotePayload = parseJsonSafe(conflict.remote_payload) ?? {};
+      const remoteVersion = Number(remotePayload.version ?? conflict.remote_version ?? 1);
+      const now = new Date().toISOString();
+
+      await db.transaction('rw', [table, db.sync_queue, db.sync_conflicts, db.sync_meta], async () => {
+        const existing = await table.get(conflict.entity_id);
+        const mergedVersion = Math.max(
+          Number(existing?.version ?? 1),
+          remoteVersion,
+          Number(mergedPayload.version ?? 1),
+        );
+        const mergedRecord = {
+          ...mergedPayload,
+          id: conflict.entity_id,
+          version: mergedVersion,
+          sync_status: 'pending',
+          updated_at: now,
+          device_id: String(mergedPayload.device_id ?? existing?.device_id ?? 'browser-web-client'),
+        };
+
+        await table.put(mergedRecord);
+
+        const queuedOps = await db.sync_queue
+          .where('[entity_type+entity_id]')
+          .equals([conflict.entity_type, conflict.entity_id])
+          .sortBy('seq');
+
+        if (queuedOps.length > 0) {
+          const coalesced = await coalesceQueuedEntityOperations(
+            db,
+            queuedOps,
+            mergedRecord,
+            remoteVersion,
+            remotePayload,
+          );
+          if (coalesced) {
+            await db.sync_queue.update(coalesced.operation_id, {
+              status: 'pending',
+              processing_started_at: null,
+              error_message: null,
+            });
+          }
+        } else {
+          const seq = await allocateNextQueueSeq(db);
+          const operationId = crypto.randomUUID();
+          await db.sync_queue.add({
+            operation_id: operationId,
+            seq,
+            entity_type: conflict.entity_type,
+            entity_id: conflict.entity_id,
+            operation_type: 'UPDATE',
+            payload: JSON.stringify(mergedRecord),
+            base_payload: conflict.remote_payload,
+            created_at: now,
+            retry_count: 0,
+            status: 'pending',
+            processing_started_at: null,
+            idempotency_key: operationId,
+            owner_user_id: userId,
+            next_retry_at: null,
+            base_version: remoteVersion,
+            client_schema_version: CLIENT_SCHEMA_VERSION,
+          });
+        }
+
+        await db.sync_conflicts.update(conflictId, {
+          status: 'resolved_merged',
+          resolved_payload: JSON.stringify(mergedRecord),
+          resolved_by: 'user',
+          resolved_at: now,
+        });
+      });
+
+      this.broadcastSyncEvent('conflict_resolved');
+      return true;
     });
   }
 
@@ -685,7 +1116,7 @@ export class WebSyncEngine {
   async discardFailedOperation(
     userId: string,
     operationId: string,
-  ): Promise<{ discarded: boolean; reverted: boolean }> {
+  ): Promise<{ discarded: boolean; reverted: boolean; discardedCount: number }> {
     return syncOutboxManager.discardFailedOperation(userId, operationId);
   }
 
@@ -706,24 +1137,20 @@ export class WebSyncEngine {
   }
 
   /**
-   * A5: Acknowledgement must never overwrite newer local edits.
-   * If later queue items exist for the same entity:
-   * - only update `version` and `last_synced_at` on the local record (keeping local data & `pending`)
-   * - update `base_version` on remaining queued items to the acknowledged server version.
-   * Only when no other queue item exists may it apply `serverRecord` and set `synced`.
+   * R1 + R9: Acknowledge server success without overwriting newer local edits,
+   * without erasing unresolved conflicts, and without ever lowering `version`.
    */
-  private async acknowledgeOutboundSuccess(
+  protected async acknowledgeOutboundSuccess(
     userId: string,
     item: SyncQueueItem,
     serverRecord?: Record<string, unknown> & { id: string; version?: number; deleted_at?: string | null },
   ): Promise<void> {
-    // B1: Fail loudly if entity type is unmapped — never silently delete the operation
     const tableName = assertSupportedEntityType(item.entity_type);
     const db = getDbForUser(userId);
     const table = db[tableName] as unknown as Table<Record<string, unknown>, string>;
     const now = new Date().toISOString();
 
-    await db.transaction('rw', [table, db.sync_queue], async () => {
+    await db.transaction('rw', [table, db.sync_queue, db.sync_conflicts], async () => {
       await db.sync_queue.delete(item.operation_id);
 
       const remaining = await db.sync_queue
@@ -731,20 +1158,39 @@ export class WebSyncEngine {
         .equals([item.entity_type, item.entity_id])
         .sortBy('seq');
 
+      const unresolvedConflicts = await db.sync_conflicts
+        .where('[entity_type+entity_id+status]')
+        .equals([item.entity_type, item.entity_id, 'unresolved'])
+        .count();
+
       const localRecord = await table.get(item.entity_id);
-      const ackVersion = Number(serverRecord?.version ?? localRecord?.version ?? 1);
+      // R9: Never decrease local version
+      const localVersion = Number(localRecord?.version ?? 1);
+      const serverVersion = Number(serverRecord?.version ?? localVersion);
+      const nextVersion = Math.max(localVersion, serverVersion);
+
+      if (unresolvedConflicts > 0) {
+        if (localRecord) {
+          await table.update(item.entity_id, {
+            version: nextVersion,
+            last_synced_at: now,
+            sync_status: 'conflict',
+          });
+        }
+        return;
+      }
 
       if (remaining.length > 0) {
         if (localRecord) {
           await table.update(item.entity_id, {
-            version: ackVersion,
+            version: nextVersion,
             last_synced_at: now,
             sync_status: 'pending',
           });
         }
         for (const nextOp of remaining) {
           await db.sync_queue.update(nextOp.operation_id, {
-            base_version: ackVersion,
+            base_version: nextVersion,
             ...(serverRecord ? { base_payload: JSON.stringify(serverRecord) } : {}),
           });
         }
@@ -754,7 +1200,7 @@ export class WebSyncEngine {
       if (localRecord) {
         await table.update(item.entity_id, {
           ...(serverRecord ?? {}),
-          version: ackVersion,
+          version: nextVersion,
           sync_status: 'synced',
           last_synced_at: now,
         });
@@ -762,7 +1208,7 @@ export class WebSyncEngine {
     });
   }
 
-  private async recordConflict(
+  private async recordConflictAndBlock(
     userId: string,
     item: SyncQueueItem,
     remoteRecord: Record<string, unknown> | null,
@@ -777,12 +1223,22 @@ export class WebSyncEngine {
     }
 
     const table = db[tableName] as unknown as Table<Record<string, unknown>, string>;
-    await db.transaction('rw', [table, db.sync_conflicts], async () => {
+    await db.transaction('rw', [table, db.sync_queue, db.sync_conflicts], async () => {
       const existing = await table.get(item.entity_id);
       if (existing) {
         await table.update(item.entity_id, { sync_status: 'conflict' });
       }
-      await this.persistConflictRecord(
+      const entityOps = await db.sync_queue
+        .where('[entity_type+entity_id]')
+        .equals([item.entity_type, item.entity_id])
+        .toArray();
+      for (const op of entityOps) {
+        await db.sync_queue.update(op.operation_id, {
+          status: 'blocked',
+          processing_started_at: null,
+        });
+      }
+      await this.upsertConflictRecord(
         db,
         userId,
         item.entity_type,
@@ -797,7 +1253,12 @@ export class WebSyncEngine {
     });
   }
 
-  private async persistConflictRecord(
+  /**
+   * R1: Upserts a conflict record. When `status === 'unresolved'` and an unresolved
+   * conflict already exists for `(entity_type, entity_id)`, refreshes the remote
+   * snapshot while keeping the original local snapshot instead of creating duplicates.
+   */
+  private async upsertConflictRecord(
     db: SchoolHubDexieDatabase,
     userId: string,
     entityType: string,
@@ -810,6 +1271,26 @@ export class WebSyncEngine {
     status: SyncConflictRecord['status'],
   ): Promise<void> {
     const now = new Date().toISOString();
+
+    if (status === 'unresolved') {
+      const existing = await db.sync_conflicts
+        .where('[entity_type+entity_id+status]')
+        .equals([entityType, entityId, 'unresolved'])
+        .first();
+      if (existing) {
+        await db.sync_conflicts.update(existing.id, {
+          remote_version:
+            typeof remotePayload.version === 'number'
+              ? remotePayload.version
+              : existing.remote_version,
+          remote_payload: JSON.stringify(remotePayload),
+          conflicting_fields: conflictingFields,
+          reason,
+        });
+        return;
+      }
+    }
+
     const conflict: SyncConflictRecord = {
       id: crypto.randomUUID(),
       user_id: userId,
@@ -827,6 +1308,8 @@ export class WebSyncEngine {
       status,
       created_at: now,
       resolved_at: status === 'unresolved' ? null : now,
+      resolved_payload: status === 'resolved_remote' ? JSON.stringify(remotePayload) : null,
+      resolved_by: status === 'resolved_remote' ? 'auto' : null,
     };
     await db.sync_conflicts.put(conflict);
   }
