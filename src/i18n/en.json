@@ -168,6 +168,10 @@
     "saveRoster": "Save roster",
     "emptyTitle": "No student groups yet",
     "emptyDescription": "Create your first class group to begin organizing students and schedules.",
+    "deleteConfirmTitle": "Permanently delete \"{{name}}\"?",
+    "deleteConfirmBody": "This action is permanent and cannot be undone. Deleting this group will permanently remove the group, all assigned students ({{count}}), their user accounts, attendance records, lessons, timetable entries, and group-scoped announcements. Shared school data and other groups will not be affected.",
+    "deleteConfirmAction": "Delete permanently",
+    "deleting": "Deleting...",
     "columns": {
       "name": "Group",
       "gradeLevel": "Grade Level",

@@ -30,7 +30,8 @@ import {
 import { isSyncEngineEnabled } from '../src/core/sync/syncFeatureFlag.ts';
 import {
   CapacitorSqliteDriver,
-  type CapacitorSqlitePluginBridge,
+  type CapacitorSqliteConnectionManager,
+  type CapacitorSqliteDbConnection,
 } from '../src/platform/mobile/capacitorSqliteDriver.ts';
 import { MobileDatabaseAdapter } from '../src/platform/mobile/mobileAdapter.ts';
 import { SqliteGroupRepository } from '../src/platform/mobile/SqliteGroupRepository.ts';
@@ -376,43 +377,105 @@ async function main(): Promise<void> {
       return 'Production outbound sync remains gated off by default.';
     });
 
-    // #10 CapacitorSqliteDriver bridge contract verification
-    await run(10, 'CapacitorSqliteDriver routes transactions, mutex, and close cleanly through native bridge', async () => {
+    // #10 CapacitorSqliteDriver hardened SQLiteConnection contract verification
+    await run(10, 'CapacitorSqliteDriver handles isConnection/retrieveConnection, tx rollback masking, encryption guard, and idempotent close', async () => {
       const calls: string[] = [];
-      const mockBridge: CapacitorSqlitePluginBridge = {
-        async createConnection(opts) {
-          calls.push(`createConnection:${opts.database}:enc=${opts.encrypted}`);
+      const activeConnections = new Map<string, { opened: boolean }>();
+      let failRollback = false;
+      let closeCount = 0;
+
+      const makeConn = (db: string): CapacitorSqliteDbConnection => ({
+        async open() {
+          calls.push(`conn.open:${db}`);
+          activeConnections.set(db, { opened: true });
         },
-        async open(opts) {
-          calls.push(`open:${opts.database}`);
+        async close() {
+          calls.push(`conn.close:${db}`);
+          activeConnections.set(db, { opened: false });
         },
-        async execute(opts) {
-          calls.push(`execute:${opts.statements.trim()}`);
+        async isDBOpen() {
+          return { result: Boolean(activeConnections.get(db)?.opened) };
         },
-        async run(opts) {
-          calls.push(`run:${opts.statement.slice(0, 12)}`);
+        async execute(statements, transaction) {
+          calls.push(`execute:${statements.trim()}:tx=${transaction}`);
+          if (failRollback && statements.trim() === 'ROLLBACK;') {
+            throw new Error('ROLLBACK_SECONDARY_ERROR');
+          }
+          return { changes: { changes: 0 } };
+        },
+        async run(statement, _values, transaction) {
+          calls.push(`run:${statement.slice(0, 12)}:tx=${transaction}`);
+          return { changes: { changes: 1 } };
         },
         async query() {
           calls.push('query');
           return { values: [] };
         },
-        async closeConnection(opts) {
-          calls.push(`close:${opts.database}`);
+      });
+
+      const mockManager: CapacitorSqliteConnectionManager = {
+        async isConnection(database) {
+          const exists = activeConnections.has(database);
+          calls.push(`isConnection:${database}=${exists}`);
+          return { result: exists };
+        },
+        async retrieveConnection(database) {
+          calls.push(`retrieveConnection:${database}`);
+          return makeConn(database);
+        },
+        async createConnection(database, encrypted, mode) {
+          calls.push(`createConnection:${database}:enc=${encrypted}:mode=${mode}`);
+          activeConnections.set(database, { opened: false });
+          return makeConn(database);
+        },
+        async closeConnection(database) {
+          closeCount += 1;
+          calls.push(`closeConnection:${database}`);
+          activeConnections.delete(database);
         },
       };
 
-      const capDriver = new CapacitorSqliteDriver(mockBridge, { encrypted: true });
+      // 1) Refuses encrypted:true without a native Android Keystore keyProvider
+      const unguardedEncrypted = new CapacitorSqliteDriver(mockManager, { encrypted: true });
+      await assert.rejects(() => unguardedEncrypted.open('schoolhub_user_alice.db'), /NOT IMPLEMENTED/);
+
+      // 2) First open creates connection; second open on same DB does not duplicate
+      const capDriver = new CapacitorSqliteDriver(mockManager, { encrypted: false });
       await capDriver.open('schoolhub_user_alice.db');
+      await capDriver.open('schoolhub_user_alice.db');
+      assert.equal(calls.filter((c) => c.startsWith('createConnection:')).length, 1);
+
+      // 3) Explicit transaction passes transaction: false on statements
       await capDriver.transaction(async () => {
         await capDriver.execute('SELECT 1;');
       });
-      await capDriver.close();
+      assert.ok(calls.includes('execute:BEGIN IMMEDIATE;:tx=false'));
+      assert.ok(calls.includes('execute:SELECT 1;:tx=false'));
+      assert.ok(calls.includes('execute:COMMIT;:tx=false'));
 
-      assert.ok(calls.includes('createConnection:schoolhub_user_alice:enc=true'));
-      assert.ok(calls.includes('execute:BEGIN IMMEDIATE;'));
-      assert.ok(calls.includes('execute:COMMIT;'));
-      assert.ok(calls.includes('close:schoolhub_user_alice'));
-      return 'CapacitorSqliteDriver encrypted connection, BEGIN IMMEDIATE/COMMIT, and close verified.';
+      // 4) Rollback error must NOT mask original error
+      failRollback = true;
+      await assert.rejects(
+        () =>
+          capDriver.transaction(async () => {
+            throw new Error('ORIGINAL_TX_ERROR');
+          }),
+        /ORIGINAL_TX_ERROR/,
+      );
+      failRollback = false;
+
+      // 5) Resume/existing connection uses retrieveConnection instead of createConnection
+      const resumedDriver = new CapacitorSqliteDriver(mockManager, { encrypted: false });
+      await resumedDriver.open('schoolhub_user_alice.db');
+      assert.ok(calls.includes('isConnection:schoolhub_user_alice=true'));
+      assert.ok(calls.includes('retrieveConnection:schoolhub_user_alice'));
+      assert.equal(calls.filter((c) => c.startsWith('createConnection:')).length, 1);
+
+      // 6) Idempotent double-close
+      await resumedDriver.close();
+      await resumedDriver.close();
+      assert.equal(closeCount, 1);
+      return 'Verified isConnection/retrieveConnection, duplicate-open prevention, unmasked rollback error, encryption guard, and idempotent double-close.';
     });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

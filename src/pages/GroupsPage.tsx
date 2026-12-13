@@ -94,6 +94,7 @@ export function GroupsPage() {
   const [editingGroup, setEditingGroup] = useState<GroupDto | null>(null);
   const [isGroupModalOpen, setIsGroupModalOpen] = useState(false);
   const [rosterGroup, setRosterGroup] = useState<GroupDto | null>(null);
+  const [groupPendingDelete, setGroupPendingDelete] = useState<GroupDto | null>(null);
   const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -166,9 +167,12 @@ export function GroupsPage() {
       apiRequest<{ ok: boolean }>(`/api/groups/${id}`, { method: 'DELETE' }),
     onSuccess: () => {
       setActionError(null);
+      setGroupPendingDelete(null);
       void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['students'] });
     },
     onError: (error) => {
+      setGroupPendingDelete(null);
       setActionError(error instanceof ApiError ? error.message : t('common.error'));
     },
   });
@@ -321,12 +325,18 @@ export function GroupsPage() {
     }
   };
 
-  const handleDeleteGroup = (id: string) => {
-    if (isPreviewMode) {
-      setPreviewGroups((prev) => prev.filter((g) => g.id !== id));
+  const handleConfirmDeleteGroup = () => {
+    if (!groupPendingDelete) {
       return;
     }
-    void deleteGroupMutation.mutate(id);
+    const targetId = groupPendingDelete.id;
+    if (isPreviewMode) {
+      setPreviewStudents((prev) => prev.filter((s) => s.groupId !== targetId));
+      setPreviewGroups((prev) => prev.filter((g) => g.id !== targetId));
+      setGroupPendingDelete(null);
+      return;
+    }
+    void deleteGroupMutation.mutate(targetId);
   };
 
   const toggleStudentSelection = (studentId: string) => {
@@ -513,7 +523,7 @@ export function GroupsPage() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleDeleteGroup(group.id)}
+                                onClick={() => setGroupPendingDelete(group)}
                                 className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
                                 aria-label={t('common.delete')}
                               >
@@ -782,6 +792,63 @@ export function GroupsPage() {
                     : t('groups.saveRoster')}
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Permanent Group Hard-Delete Confirmation Modal */}
+      {groupPendingDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-group-modal-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-900 p-6 space-y-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <h2
+                  id="delete-group-modal-title"
+                  className="text-base font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  {t('groups.deleteConfirmTitle', { name: groupPendingDelete.name })}
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={!isPreviewMode && deleteGroupMutation.isPending}
+                onClick={() => setGroupPendingDelete(null)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label={t('common.cancel')}
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+              {t('groups.deleteConfirmBody', { count: groupPendingDelete.studentCount })}
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={!isPreviewMode && deleteGroupMutation.isPending}
+                onClick={() => setGroupPendingDelete(null)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={!isPreviewMode && deleteGroupMutation.isPending}
+                onClick={handleConfirmDeleteGroup}
+                className="rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 px-4 py-2 text-sm font-semibold text-white"
+              >
+                {!isPreviewMode && deleteGroupMutation.isPending
+                  ? t('groups.deleting')
+                  : t('groups.deleteConfirmAction')}
+              </button>
             </div>
           </div>
         </div>

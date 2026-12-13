@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "studio.ai.schoolhub_4062.twa",
+      "sha256_cert_fingerprints": [
+        "02:74:D5:0C:C3:2F:19:E1:51:2F:6C:11:6E:B4:C6:08:B7:12:93:55:F3:42:E7:5F:43:DD:69:E1:75:5B:56:DE"
+      ]
+    }
+  }
+]

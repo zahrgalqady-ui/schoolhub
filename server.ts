@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -84,10 +85,35 @@ async function startServer(): Promise<void> {
     res.status(404).json({ error: 'API route not found' });
   });
 
+  // Public Digital Asset Links endpoint for Android TWA verification.
+  // Registered before express.static (which ignores dotfiles by default) and
+  // before any SPA fallback or Vite middleware so it always returns 200 JSON without auth or redirects.
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    const distAssetLinks = path.resolve(__dirname, 'dist', '.well-known', 'assetlinks.json');
+    const publicAssetLinks = path.resolve(__dirname, 'public', '.well-known', 'assetlinks.json');
+    const filePath = fs.existsSync(distAssetLinks) ? distAssetLinks : publicAssetLinks;
+
+    if (!fs.existsSync(filePath)) {
+      res.status(404).type('application/json').send('[]');
+      return;
+    }
+
+    const content = fs.readFileSync(filePath, 'utf-8');
+    res
+      .status(200)
+      .setHeader('Content-Type', 'application/json')
+      .setHeader('Cache-Control', 'public, max-age=3600')
+      .send(content);
+  });
+
   if (env.isProduction) {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (req, res, next) => {
+      if (/^\/(api|auth|sync|uploads|downloads|\.well-known)(\/|$)/.test(req.path)) {
+        next();
+        return;
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

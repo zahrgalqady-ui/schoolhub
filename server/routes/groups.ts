@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 import {
@@ -14,13 +14,41 @@ import { getDb } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { validateRequest } from '../middleware/validate.ts';
-import { academicYears, groups, students, users } from '../schema.ts';
+import {
+  academicYears,
+  announcements,
+  attendance,
+  backgroundJobs,
+  groups,
+  lessonFiles,
+  lessons,
+  messages,
+  notifications,
+  parentStudents,
+  sessions,
+  students,
+  teachers,
+  timetableEntries,
+  users,
+} from '../schema.ts';
 
 export const groupsRouter = Router();
 
 const listGroupsQuerySchema = paginationQuerySchema.extend({
   academicYear: z.string().trim().max(32).optional(),
 });
+
+// Explicit column selection matching the actual live `schoolhub.groups` table.
+// Avoids querying unapplied Gate 3 sync columns (`version`, `deleted_at`).
+const groupColumns = {
+  id: groups.id,
+  name: groups.name,
+  gradeLevel: groups.gradeLevel,
+  academicYearId: groups.academicYearId,
+  academicYear: groups.academicYear,
+  createdAt: groups.createdAt,
+  updatedAt: groups.updatedAt,
+};
 
 groupsRouter.use(requireAuth);
 
@@ -32,18 +60,27 @@ groupsRouter.get(
       const db = getDb();
       const parsed = listGroupsQuerySchema.parse(req.query);
       const whereClause = parsed.academicYear
-        ? and(eq(groups.academicYear, parsed.academicYear), isNull(groups.deletedAt))
-        : isNull(groups.deletedAt);
+        ? eq(groups.academicYear, parsed.academicYear)
+        : undefined;
 
       const [groupRows, totalRows] = await Promise.all([
-        db
-          .select()
-          .from(groups)
-          .where(whereClause)
-          .orderBy(asc(groups.gradeLevel), asc(groups.name))
-          .limit(parsed.limit)
-          .offset(parsed.offset),
-        db.select({ total: count() }).from(groups).where(whereClause),
+        whereClause
+          ? db
+              .select(groupColumns)
+              .from(groups)
+              .where(whereClause)
+              .orderBy(asc(groups.gradeLevel), asc(groups.name))
+              .limit(parsed.limit)
+              .offset(parsed.offset)
+          : db
+              .select(groupColumns)
+              .from(groups)
+              .orderBy(asc(groups.gradeLevel), asc(groups.name))
+              .limit(parsed.limit)
+              .offset(parsed.offset),
+        whereClause
+          ? db.select({ total: count() }).from(groups).where(whereClause)
+          : db.select({ total: count() }).from(groups),
       ]);
 
       const groupIds = groupRows.map((g) => g.id);
@@ -112,25 +149,35 @@ groupsRouter.post(
         resolvedYearName = yearRow.name;
       }
 
-      const [created] = await db
-        .insert(groups)
-        .values({
-          name: input.name,
-          gradeLevel: input.gradeLevel,
-          academicYearId: input.academicYearId ?? null,
-          academicYear: resolvedYearName,
-        })
-        .returning();
+      // Use explicit parameterized SQL INSERT so Drizzle does not emit unapplied
+      // Gate 3 columns (`version`, `deleted_at`) from `server/schema.ts`.
+      const insertedRows = await db.execute<{
+        id: string;
+        name: string;
+        grade_level: string;
+        academic_year_id: string | null;
+        academic_year: string;
+        created_at: Date | string;
+        updated_at: Date | string;
+      }>(sql`
+        INSERT INTO schoolhub.groups (name, grade_level, academic_year_id, academic_year)
+        VALUES (${input.name}, ${input.gradeLevel}, ${input.academicYearId ?? null}, ${resolvedYearName})
+        RETURNING id, name, grade_level, academic_year_id, academic_year, created_at, updated_at
+      `);
+      const created = insertedRows[0];
+      if (!created) {
+        throw new Error('Failed to create group');
+      }
 
       const dto: GroupDto = {
         id: created.id,
         name: created.name,
-        gradeLevel: created.gradeLevel,
-        academicYearId: created.academicYearId,
-        academicYear: created.academicYear,
+        gradeLevel: created.grade_level,
+        academicYearId: created.academic_year_id,
+        academicYear: created.academic_year,
         studentCount: 0,
-        createdAt: created.createdAt.toISOString(),
-        updatedAt: created.updatedAt.toISOString(),
+        createdAt: new Date(created.created_at).toISOString(),
+        updatedAt: new Date(created.updated_at).toISOString(),
       };
 
       res.status(201).json({ group: dto });
@@ -155,9 +202,9 @@ groupsRouter.patch(
       const input = updateGroupSchema.parse(req.body);
 
       const [existing] = await db
-        .select()
+        .select(groupColumns)
         .from(groups)
-        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
+        .where(eq(groups.id, id))
         .limit(1);
       if (!existing) {
         res.status(404).json({ error: 'Group not found' });
@@ -189,11 +236,10 @@ groupsRouter.patch(
           gradeLevel: input.gradeLevel ?? existing.gradeLevel,
           academicYearId: nextAcademicYearId,
           academicYear: nextAcademicYear,
-          version: sql`${groups.version} + 1`,
           updatedAt: new Date(),
         })
-        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
-        .returning();
+        .where(eq(groups.id, id))
+        .returning(groupColumns);
 
       if (!updated) {
         res.status(404).json({ error: 'Group not found' });
@@ -227,6 +273,263 @@ groupsRouter.patch(
   },
 );
 
+/**
+ * Comprehensive transactional Hard Delete for a group and all exclusively owned
+ * dependent records (students, their attendance, parent-student links, lessons,
+ * lesson files, timetable entries, group-scoped announcements, and exclusive
+ * student user accounts/sessions/notifications/messages).
+ *
+ * Shared records (teachers, subjects, rooms, periods, academic years, parent
+ * accounts, school-wide announcements, and other groups' data) are never deleted.
+ */
+export async function hardDeleteGroupInTransaction(
+  db: ReturnType<typeof getDb>,
+  groupId: string,
+  options?: { injectFailureAfterStep?: string },
+): Promise<{
+  notFound?: boolean;
+  deleted: {
+    groupId: string;
+    students: number;
+    users: number;
+    attendance: number;
+    parentLinks: number;
+    lessons: number;
+    lessonFiles: number;
+    timetableEntries: number;
+    announcements: number;
+    notifications: number;
+    messages: number;
+    sessions: number;
+  };
+}> {
+  return db.transaction(async (tx) => {
+    // 1. Lock and verify the target group exists.
+    const [targetGroup] = await tx
+      .select({ id: groups.id, name: groups.name })
+      .from(groups)
+      .where(eq(groups.id, groupId))
+      .for('update')
+      .limit(1);
+
+    if (!targetGroup) {
+      return {
+        notFound: true,
+        deleted: {
+          groupId,
+          students: 0,
+          users: 0,
+          attendance: 0,
+          parentLinks: 0,
+          lessons: 0,
+          lessonFiles: 0,
+          timetableEntries: 0,
+          announcements: 0,
+          notifications: 0,
+          messages: 0,
+          sessions: 0,
+        },
+      };
+    }
+
+    // 2. Lock and enumerate all students belonging exclusively to this group.
+    const studentRows = await tx
+      .select({ id: students.id, userId: students.userId })
+      .from(students)
+      .where(eq(students.groupId, groupId))
+      .for('update');
+    const studentIds = studentRows.map((s) => s.id);
+    const candidateUserIds = Array.from(new Set(studentRows.map((s) => s.userId)));
+
+    // Guard: never delete a user account that also owns a teacher record.
+    let exclusiveStudentUserIds = candidateUserIds;
+    if (candidateUserIds.length > 0) {
+      const teacherMatches = await tx
+        .select({ userId: teachers.userId })
+        .from(teachers)
+        .where(inArray(teachers.userId, candidateUserIds));
+      const teacherUserIdSet = new Set(teacherMatches.map((t) => t.userId));
+      exclusiveStudentUserIds = candidateUserIds.filter((uid) => !teacherUserIdSet.has(uid));
+    }
+
+    // 3. Lock and enumerate all lessons belonging exclusively to this group.
+    const lessonRows = await tx
+      .select({ id: lessons.id })
+      .from(lessons)
+      .where(eq(lessons.groupId, groupId))
+      .for('update');
+    const lessonIds = lessonRows.map((l) => l.id);
+
+    // 4. Delete in strict leaf-to-root FK order (explicit, no blind cascade).
+    let deletedAttendance = 0;
+    if (studentIds.length > 0 || lessonIds.length > 0) {
+      const attCondition =
+        studentIds.length > 0 && lessonIds.length > 0
+          ? or(inArray(attendance.studentId, studentIds), inArray(attendance.lessonId, lessonIds))
+          : studentIds.length > 0
+            ? inArray(attendance.studentId, studentIds)
+            : inArray(attendance.lessonId, lessonIds);
+      const removed = await tx.delete(attendance).where(attCondition).returning({ id: attendance.id });
+      deletedAttendance = removed.length;
+    }
+
+    if (options?.injectFailureAfterStep === 'attendance') {
+      throw new Error('INJECTED_FAILURE_AFTER_ATTENDANCE');
+    }
+
+    let deletedParentLinks = 0;
+    if (studentIds.length > 0) {
+      // Remove only the link rows; parent user accounts remain intact.
+      const removed = await tx
+        .delete(parentStudents)
+        .where(inArray(parentStudents.studentId, studentIds))
+        .returning({ id: parentStudents.id });
+      deletedParentLinks = removed.length;
+    }
+
+    let deletedLessonFiles = 0;
+    if (lessonIds.length > 0) {
+      const removed = await tx
+        .delete(lessonFiles)
+        .where(inArray(lessonFiles.lessonId, lessonIds))
+        .returning({ id: lessonFiles.id });
+      deletedLessonFiles = removed.length;
+    }
+
+    const removedLessons = await tx
+      .delete(lessons)
+      .where(eq(lessons.groupId, groupId))
+      .returning({ id: lessons.id });
+
+    const removedTimetable = await tx
+      .delete(timetableEntries)
+      .where(eq(timetableEntries.groupId, groupId))
+      .returning({ id: timetableEntries.id });
+
+    // Remove only group-scoped announcements; school-wide (group_id IS NULL) remain intact.
+    let deletedAnnouncements = 0;
+    const removedGroupAnnouncements = await tx
+      .delete(announcements)
+      .where(eq(announcements.groupId, groupId))
+      .returning({ id: announcements.id });
+    deletedAnnouncements += removedGroupAnnouncements.length;
+
+    let deletedStudents = 0;
+    if (studentIds.length > 0) {
+      const removed = await tx
+        .delete(students)
+        .where(inArray(students.id, studentIds))
+        .returning({ id: students.id });
+      deletedStudents = removed.length;
+    }
+
+    let deletedNotifications = 0;
+    let deletedMessages = 0;
+    let deletedSessions = 0;
+    let deletedUsers = 0;
+
+    if (exclusiveStudentUserIds.length > 0) {
+      const removedNotifications = await tx
+        .delete(notifications)
+        .where(inArray(notifications.userId, exclusiveStudentUserIds))
+        .returning({ id: notifications.id });
+      deletedNotifications = removedNotifications.length;
+
+      const removedMessages = await tx
+        .delete(messages)
+        .where(
+          or(
+            inArray(messages.senderId, exclusiveStudentUserIds),
+            inArray(messages.recipientId, exclusiveStudentUserIds),
+          ),
+        )
+        .returning({ id: messages.id });
+      deletedMessages = removedMessages.length;
+
+      const removedSessions = await tx
+        .delete(sessions)
+        .where(inArray(sessions.userId, exclusiveStudentUserIds))
+        .returning({ id: sessions.id });
+      deletedSessions = removedSessions.length;
+
+      const removedStudentAnnouncements = await tx
+        .delete(announcements)
+        .where(inArray(announcements.authorId, exclusiveStudentUserIds))
+        .returning({ id: announcements.id });
+      deletedAnnouncements += removedStudentAnnouncements.length;
+
+      await tx
+        .update(attendance)
+        .set({ recordedBy: null })
+        .where(inArray(attendance.recordedBy, exclusiveStudentUserIds));
+
+      await tx
+        .update(backgroundJobs)
+        .set({ createdBy: null })
+        .where(inArray(backgroundJobs.createdBy, exclusiveStudentUserIds));
+
+      const removedUsers = await tx
+        .delete(users)
+        .where(inArray(users.id, exclusiveStudentUserIds))
+        .returning({ id: users.id });
+      deletedUsers = removedUsers.length;
+    }
+
+    const removedGroup = await tx
+      .delete(groups)
+      .where(eq(groups.id, groupId))
+      .returning({ id: groups.id });
+
+    if (removedGroup.length !== 1) {
+      throw new Error('Failed to delete target group record');
+    }
+
+    // 5. Post-delete integrity check inside the same transaction.
+    const [{ remainingStudents }] = await tx
+      .select({ remainingStudents: count() })
+      .from(students)
+      .where(eq(students.groupId, groupId));
+    const [{ remainingLessons }] = await tx
+      .select({ remainingLessons: count() })
+      .from(lessons)
+      .where(eq(lessons.groupId, groupId));
+    const [{ remainingTimetable }] = await tx
+      .select({ remainingTimetable: count() })
+      .from(timetableEntries)
+      .where(eq(timetableEntries.groupId, groupId));
+    const [{ remainingAnnouncements }] = await tx
+      .select({ remainingAnnouncements: count() })
+      .from(announcements)
+      .where(eq(announcements.groupId, groupId));
+
+    if (
+      Number(remainingStudents) > 0 ||
+      Number(remainingLessons) > 0 ||
+      Number(remainingTimetable) > 0 ||
+      Number(remainingAnnouncements) > 0
+    ) {
+      throw new Error('Hard delete verification failed: orphan records remain');
+    }
+
+    return {
+      deleted: {
+        groupId,
+        students: deletedStudents,
+        users: deletedUsers,
+        attendance: deletedAttendance,
+        parentLinks: deletedParentLinks,
+        lessons: removedLessons.length,
+        lessonFiles: deletedLessonFiles,
+        timetableEntries: removedTimetable.length,
+        announcements: deletedAnnouncements,
+        notifications: deletedNotifications,
+        messages: deletedMessages,
+        sessions: deletedSessions,
+      },
+    };
+  });
+}
+
 groupsRouter.delete(
   '/:id',
   requireRole('admin'),
@@ -235,29 +538,18 @@ groupsRouter.delete(
     try {
       const db = getDb();
       const { id } = idParamSchema.parse(req.params);
+      const result = await hardDeleteGroupInTransaction(db, id);
 
-      // Soft-delete tombstone preserves deletion visibility for offline sync clients
-      const now = new Date();
-      const [deleted] = await db
-        .update(groups)
-        .set({
-          deletedAt: now,
-          version: sql`${groups.version} + 1`,
-          updatedAt: now,
-        })
-        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
-        .returning({ id: groups.id });
-
-      if (!deleted) {
+      if (result.notFound) {
         res.status(404).json({ error: 'Group not found' });
         return;
       }
 
-      res.json({ ok: true, id: deleted.id });
+      res.json({ ok: true, id, deleted: result.deleted });
     } catch (error) {
       if (getPgErrorCode(error) === '23503') {
         res.status(409).json({
-          error: 'Cannot delete this group while it has scheduled timetable entries or lessons',
+          error: 'Cannot delete this group due to remaining referenced records',
         });
         return;
       }
@@ -278,7 +570,7 @@ groupsRouter.get(
       const [group] = await db
         .select({ id: groups.id, name: groups.name })
         .from(groups)
-        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
+        .where(eq(groups.id, id))
         .limit(1);
 
       if (!group) {
@@ -329,7 +621,7 @@ groupsRouter.put(
       const [group] = await db
         .select({ id: groups.id })
         .from(groups)
-        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
+        .where(eq(groups.id, id))
         .limit(1);
 
       if (!group) {
