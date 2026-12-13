@@ -37,6 +37,7 @@ import { syncOperationsRouter } from './server/routes/syncOperations.ts';
 import { teachersRouter } from './server/routes/teachers.ts';
 import { timetableRouter } from './server/routes/timetable.ts';
 import { usersRouter } from './server/routes/users.ts';
+import { excelImportRouter } from './server/routes/excelImport.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -80,6 +81,7 @@ async function startServer(): Promise<void> {
   app.use('/api/jobs', jobsRouter);
   app.use('/api/dashboard', dashboardRouter);
   app.use('/api/sync', syncOperationsRouter);
+  app.use('/api/excel', excelImportRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
