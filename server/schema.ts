@@ -36,6 +36,7 @@ export const users = schoolhubSchema.table(
     fullName: varchar('full_name', { length: 150 }).notNull(),
     preferredLang: varchar('preferred_lang', { length: 5 }).default('en').notNull(),
     isActive: boolean('is_active').default(true).notNull(),
+    permissionVersion: integer('permission_version').default(1).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
   },
@@ -445,5 +446,101 @@ export const syncChangeLog = schoolhubSchema.table(
   (table) => [
     index('sync_change_log_entity_cursor_idx').on(table.entityType, table.txid, table.changeId),
     index('sync_change_log_entity_id_idx').on(table.entityType, table.entityId, table.changeId),
+  ],
+);
+
+export const permissions = schoolhubSchema.table(
+  'permissions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    code: varchar('code', { length: 64 }).notNull().unique(),
+    name: varchar('name', { length: 120 }).notNull(),
+    description: varchar('description', { length: 255 }),
+    category: varchar('category', { length: 64 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('permissions_code_idx').on(table.code),
+    index('permissions_category_idx').on(table.category),
+  ],
+);
+
+export const rolePermissions = schoolhubSchema.table(
+  'role_permissions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    roleId: uuid('role_id')
+      .notNull()
+      .references(() => roles.id, { onDelete: 'cascade' }),
+    permissionId: uuid('permission_id')
+      .notNull()
+      .references(() => permissions.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('role_permissions_unique_idx').on(table.roleId, table.permissionId),
+    index('role_permissions_role_id_idx').on(table.roleId),
+    index('role_permissions_permission_id_idx').on(table.permissionId),
+  ],
+);
+
+export const userPermissionOverrides = schoolhubSchema.table(
+  'user_permission_overrides',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    permissionId: uuid('permission_id')
+      .notNull()
+      .references(() => permissions.id, { onDelete: 'cascade' }),
+    isAllowed: boolean('is_allowed').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('user_permission_overrides_unique_idx').on(table.userId, table.permissionId),
+    index('user_permission_overrides_user_id_idx').on(table.userId),
+    index('user_permission_overrides_permission_id_idx').on(table.permissionId),
+  ],
+);
+
+export const userPermissionScopes = schoolhubSchema.table(
+  'user_permission_scopes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    permissionId: uuid('permission_id')
+      .references(() => permissions.id, { onDelete: 'cascade' }),
+    scopeType: varchar('scope_type', { length: 32 }).notNull(),
+    scopeId: uuid('scope_id'),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('user_permission_scopes_user_id_idx').on(table.userId),
+    index('user_permission_scopes_permission_id_idx').on(table.permissionId),
+  ],
+);
+
+export const permissionAuditLogs = schoolhubSchema.table(
+  'permission_audit_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
+    targetUserId: uuid('target_user_id').references(() => users.id, { onDelete: 'set null' }),
+    roleId: uuid('role_id').references(() => roles.id, { onDelete: 'set null' }),
+    permissionId: uuid('permission_id').references(() => permissions.id, { onDelete: 'set null' }),
+    action: varchar('action', { length: 64 }).notNull(),
+    targetType: varchar('target_type', { length: 64 }),
+    details: jsonb('details').$type<Record<string, unknown>>().default({}).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('permission_audit_logs_actor_id_idx').on(table.actorId),
+    index('permission_audit_logs_target_user_id_idx').on(table.targetUserId),
+    index('permission_audit_logs_created_at_idx').on(table.createdAt),
   ],
 );
