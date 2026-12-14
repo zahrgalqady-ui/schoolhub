@@ -12,6 +12,7 @@ import {
 import { getDb } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
+import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { academicYears } from '../schema.ts';
 
@@ -42,6 +43,9 @@ academicYearsRouter.use(requireAuth);
 
 academicYearsRouter.get(
   '/',
+  requirePermission('academic_years.read', {
+    legacyRoles: ['admin', 'teacher', 'student', 'parent'],
+  }),
   validateRequest({ query: paginationQuerySchema }),
   async (req, res, next) => {
     try {

@@ -13,8 +13,16 @@ import {
 import { ensureBaseRoles, getDb } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
+import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { roles, subjects, teachers, teacherSubjects, users } from '../schema.ts';
+
+interface LimitedTeacherDto {
+  id: string;
+  fullName: string;
+  specialization: string | null;
+  subjects: TeacherSubjectSummary[];
+}
 
 export const teachersRouter = Router();
 
@@ -60,11 +68,54 @@ async function loadTeacherSubjectsMap(
 
 teachersRouter.get(
   '/',
+  requirePermission('teachers.read', { legacyRoles: ['admin', 'teacher', 'student', 'parent'] }),
   validateRequest({ query: paginationQuerySchema }),
   async (req, res, next) => {
     try {
       const db = getDb();
+      const authUser = req.authUser!;
       const parsed = paginationQuerySchema.parse(req.query);
+
+      if (authUser.role !== 'admin') {
+        // OD-02: Separate SQL column projection so sensitive fields are never fetched or serialized.
+        // Only active teacher accounts are exposed to non-admin directory callers.
+        const [rows, totalRows] = await Promise.all([
+          db
+            .select({
+              id: teachers.id,
+              fullName: users.fullName,
+              specialization: teachers.specialization,
+            })
+            .from(teachers)
+            .innerJoin(users, eq(teachers.userId, users.id))
+            .where(eq(users.isActive, true))
+            .orderBy(asc(users.fullName))
+            .limit(parsed.limit)
+            .offset(parsed.offset),
+          db
+            .select({ total: count() })
+            .from(teachers)
+            .innerJoin(users, eq(teachers.userId, users.id))
+            .where(eq(users.isActive, true)),
+        ]);
+
+        const subjectMap = await loadTeacherSubjectsMap(rows.map((r) => r.id));
+
+        const items: LimitedTeacherDto[] = rows.map((row) => ({
+          id: row.id,
+          fullName: row.fullName,
+          specialization: row.specialization,
+          subjects: subjectMap.get(row.id) ?? [],
+        }));
+
+        res.json({
+          items,
+          total: Number(totalRows[0]?.total ?? 0),
+          limit: parsed.limit,
+          offset: parsed.offset,
+        });
+        return;
+      }
 
       const [rows, totalRows] = await Promise.all([
         db
@@ -118,6 +169,7 @@ teachersRouter.get(
 
 teachersRouter.post(
   '/',
+  requirePermission('teachers.create', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ body: createTeacherSchema }),
   async (req, res, next) => {
@@ -224,6 +276,7 @@ teachersRouter.post(
 
 teachersRouter.patch(
   '/:id',
+  requirePermission('teachers.update', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ params: idParamSchema, body: updateTeacherSchema }),
   async (req, res, next) => {
@@ -334,6 +387,7 @@ teachersRouter.patch(
 
 teachersRouter.put(
   '/:id/subjects',
+  requirePermission('teachers.assign_subjects', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ params: idParamSchema, body: assignTeacherSubjectsSchema }),
   async (req, res, next) => {

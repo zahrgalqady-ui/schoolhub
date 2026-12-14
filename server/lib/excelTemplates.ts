@@ -98,9 +98,16 @@ export function generateExcelTemplateBuffer(def: ExcelTemplateDefinition): Buffe
   return out as Buffer;
 }
 
-export function parseExcelWorkbookBuffer(buffer: Buffer): Record<string, unknown>[] {
+export const MAX_EXCEL_IMPORT_ROWS = 2000;
+
+export function parseExcelWorkbookBuffer(
+  buffer: Buffer,
+  options?: { maxRows?: number },
+): Record<string, unknown>[] {
+  const maxRows = options?.maxRows ?? MAX_EXCEL_IMPORT_ROWS;
   const wb = XLSX.read(buffer, { type: 'buffer', cellText: false, cellDates: true });
-  const firstSheetName = wb.SheetNames.find((name) => !name.toLowerCase().includes('instruction')) ?? wb.SheetNames[0];
+  const firstSheetName =
+    wb.SheetNames.find((name) => !name.toLowerCase().includes('instruction')) ?? wb.SheetNames[0];
   if (!firstSheetName) {
     throw new Error('No worksheets found in uploaded Excel file');
   }
@@ -109,5 +116,8 @@ export function parseExcelWorkbookBuffer(buffer: Buffer): Record<string, unknown
     throw new Error('Worksheet is empty');
   }
   const json = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+  if (json.length > maxRows) {
+    throw new Error(`Excel file exceeds maximum allowed row limit (${maxRows})`);
+  }
   return json;
 }

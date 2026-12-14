@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { eq, or, sql } from 'drizzle-orm';
 import { Router } from 'express';
@@ -10,7 +11,8 @@ import {
   type SupportedLang,
   type UserRole,
 } from '../../shared/schemas.ts';
-import { ensureBaseRoles, getDb } from '../db.ts';
+import { BOOTSTRAP_ADMIN_LOCK_ID, ensureBaseRoles, getDb } from '../db.ts';
+import { env } from '../env.ts';
 import {
   clearSessionCookie,
   createSessionForUser,
@@ -68,12 +70,73 @@ authRouter.get('/setup-status', async (_req, res, next) => {
   }
 });
 
+export { BOOTSTRAP_ADMIN_LOCK_ID };
+
+export function verifyBootstrapToken(
+  expectedToken: string,
+  providedToken: string | undefined,
+): boolean {
+  if (!expectedToken) {
+    return true;
+  }
+  if (!providedToken || typeof providedToken !== 'string') {
+    return false;
+  }
+  const expectedBuf = Buffer.from(expectedToken, 'utf8');
+  const providedBuf = Buffer.from(providedToken.trim(), 'utf8');
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+export function evaluateBootstrapTokenAccess(params: {
+  isProduction: boolean;
+  expectedToken: string;
+  providedToken: string | undefined;
+}): { allowed: true } | { allowed: false; status: 403 | 503; error: string } {
+  const expected = params.expectedToken.trim();
+  if (params.isProduction && !expected) {
+    return {
+      allowed: false,
+      status: 503,
+      error: 'Bootstrap token is not configured in production',
+    };
+  }
+  if (expected && !verifyBootstrapToken(expected, params.providedToken)) {
+    return {
+      allowed: false,
+      status: 403,
+      error: 'Invalid bootstrap token',
+    };
+  }
+  return { allowed: true };
+}
+
 authRouter.post(
   '/bootstrap-admin',
   loginRateLimiter,
   validateRequest({ body: bootstrapAdminSchema }),
   async (req, res, next) => {
     try {
+      const providedTokenHeader = req.headers['x-bootstrap-token'];
+      const providedToken =
+        typeof providedTokenHeader === 'string' ? providedTokenHeader : undefined;
+
+      const tokenCheck = evaluateBootstrapTokenAccess({
+        isProduction: env.isProduction,
+        expectedToken: env.bootstrapAdminToken,
+        providedToken,
+      });
+
+      if (!tokenCheck.allowed) {
+        console.warn(
+          `[AUTH] Rejected bootstrap-admin attempt: ${tokenCheck.error} (status=${tokenCheck.status})`,
+        );
+        res.status(tokenCheck.status).json({ error: tokenCheck.error });
+        return;
+      }
+
       const db = getDb();
       await ensureBaseRoles();
 
@@ -85,6 +148,10 @@ authRouter.post(
       };
 
       const created = await db.transaction(async (tx) => {
+        // Serialize concurrent bootstrap attempts using a transaction-scoped advisory lock
+        // (zero schema change required; automatically released on commit/rollback).
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(${BOOTSTRAP_ADMIN_LOCK_ID})`);
+
         const existingAdmins = await tx
           .select({ id: users.id })
           .from(users)

@@ -10,6 +10,7 @@ import {
 import { getDb } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
+import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { periods } from '../schema.ts';
 
@@ -32,6 +33,7 @@ periodsRouter.use(requireAuth);
 
 periodsRouter.get(
   '/',
+  requirePermission('periods.read', { legacyRoles: ['admin', 'teacher', 'student', 'parent'] }),
   validateRequest({ query: paginationQuerySchema }),
   async (req, res, next) => {
     try {

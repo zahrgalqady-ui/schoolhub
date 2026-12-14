@@ -10,6 +10,7 @@ import {
 import { getDb } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
+import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { subjects } from '../schema.ts';
 
@@ -30,6 +31,7 @@ subjectsRouter.use(requireAuth);
 
 subjectsRouter.get(
   '/',
+  requirePermission('subjects.read', { legacyRoles: ['admin', 'teacher', 'student', 'parent'] }),
   validateRequest({ query: paginationQuerySchema }),
   async (req, res, next) => {
     try {

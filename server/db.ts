@@ -253,6 +253,8 @@ export async function ensureBaseRoles(): Promise<void> {
     .onConflictDoNothing({ target: schema.roles.name });
 }
 
+export const BOOTSTRAP_ADMIN_LOCK_ID = 724910384;
+
 export async function ensureInitialAdminFromEnv(): Promise<void> {
   if (dbDetached || !dbInstance || !env.adminPassword) {
     return;
@@ -260,40 +262,52 @@ export async function ensureInitialAdminFromEnv(): Promise<void> {
 
   await ensureBaseRoles();
 
-  const existingAdmins = await dbInstance
-    .select({ id: schema.users.id })
-    .from(schema.users)
-    .innerJoin(schema.roles, eq(schema.users.roleId, schema.roles.id))
-    .where(and(eq(schema.roles.name, 'admin'), sql`true`))
-    .limit(1);
-
-  if (existingAdmins.length > 0) {
-    return;
-  }
-
-  const [adminRole] = await dbInstance
-    .select({ id: schema.roles.id })
-    .from(schema.roles)
-    .where(eq(schema.roles.name, 'admin'))
-    .limit(1);
-
-  if (!adminRole) {
-    return;
-  }
-
   const passwordHash = await bcrypt.hash(env.adminPassword, 12);
-  await dbInstance
-    .insert(schema.users)
-    .values({
-      roleId: adminRole.id,
-      username: env.adminUsername,
-      email: env.adminEmail,
-      passwordHash,
-      fullName: 'System Administrator',
-      preferredLang: 'en',
-      isActive: true,
-    })
-    .onConflictDoNothing();
 
-  console.info(`[SchoolHub] Initial administrator created for ${env.adminEmail}`);
+  const created = await dbInstance.transaction(async (tx) => {
+    // Share the exact same transaction-scoped advisory lock as POST /api/auth/bootstrap-admin
+    // so concurrent startup/reconnect and HTTP bootstrap cannot both create an initial admin.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${BOOTSTRAP_ADMIN_LOCK_ID})`);
+
+    const existingAdmins = await tx
+      .select({ id: schema.users.id })
+      .from(schema.users)
+      .innerJoin(schema.roles, eq(schema.users.roleId, schema.roles.id))
+      .where(and(eq(schema.roles.name, 'admin'), sql`true`))
+      .limit(1);
+
+    if (existingAdmins.length > 0) {
+      return false;
+    }
+
+    const [adminRole] = await tx
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, 'admin'))
+      .limit(1);
+
+    if (!adminRole) {
+      return false;
+    }
+
+    const inserted = await tx
+      .insert(schema.users)
+      .values({
+        roleId: adminRole.id,
+        username: env.adminUsername,
+        email: env.adminEmail,
+        passwordHash,
+        fullName: 'System Administrator',
+        preferredLang: 'en',
+        isActive: true,
+      })
+      .onConflictDoNothing()
+      .returning({ id: schema.users.id });
+
+    return inserted.length > 0;
+  });
+
+  if (created) {
+    console.info(`[SchoolHub] Initial administrator created for ${env.adminEmail}`);
+  }
 }

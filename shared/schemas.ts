@@ -154,6 +154,30 @@ export const assignGroupStudentsSchema = z.object({
 });
 export type AssignGroupStudentsInput = z.infer<typeof assignGroupStudentsSchema>;
 
+export const GROUP_LIFECYCLE_EVENT_TYPES = [
+  'GROUP_CREATED',
+  'GROUP_UPDATED',
+  'GROUP_ARCHIVED',
+  'GROUP_RESTORED',
+] as const;
+export type GroupLifecycleEventType = (typeof GROUP_LIFECYCLE_EVENT_TYPES)[number];
+
+export const GROUP_LIFECYCLE_AUDIT_ACTIONS = [
+  'GROUP_ARCHIVED',
+  'GROUP_RESTORED',
+] as const;
+export type GroupLifecycleAuditAction = (typeof GROUP_LIFECYCLE_AUDIT_ACTIONS)[number];
+
+export const archiveGroupSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+});
+export type ArchiveGroupInput = z.infer<typeof archiveGroupSchema>;
+
+export const restoreGroupSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+});
+export type RestoreGroupInput = z.infer<typeof restoreGroupSchema>;
+
 export const createSubjectSchema = z.object({
   name: z.string().trim().min(2, 'Subject name is required').max(120),
   nameAr: z.string().trim().max(120).nullable().optional(),
@@ -280,6 +304,8 @@ export interface GroupDto {
   academicYearId: string | null;
   academicYear: string;
   studentCount: number;
+  version?: number;
+  deletedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

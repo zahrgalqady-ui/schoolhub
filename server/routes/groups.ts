@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 import {
@@ -12,7 +12,13 @@ import {
 } from '../../shared/schemas.ts';
 import { getDb } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
+import {
+  getAllowedGroupIdsForParent,
+  getGroupIdForStudent,
+  resolveTeacherAssignedGroupIds,
+} from '../lib/scope.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
+import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import {
   academicYears,
@@ -54,33 +60,54 @@ groupsRouter.use(requireAuth);
 
 groupsRouter.get(
   '/',
+  requirePermission('groups.read', { legacyRoles: ['admin', 'teacher', 'student', 'parent'] }),
   validateRequest({ query: listGroupsQuerySchema }),
   async (req, res, next) => {
     try {
       const db = getDb();
+      const authUser = req.authUser!;
       const parsed = listGroupsQuerySchema.parse(req.query);
-      const whereClause = parsed.academicYear
-        ? eq(groups.academicYear, parsed.academicYear)
-        : undefined;
+
+      const conditions = [isNull(groups.deletedAt)];
+
+      if (authUser.role === 'teacher') {
+        const assignedGroupIds = await resolveTeacherAssignedGroupIds(db, authUser.id);
+        if (assignedGroupIds.length === 0) {
+          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
+          return;
+        }
+        conditions.push(inArray(groups.id, assignedGroupIds));
+      } else if (authUser.role === 'student') {
+        const studentGroupId = await getGroupIdForStudent(db, authUser.id);
+        if (!studentGroupId) {
+          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
+          return;
+        }
+        conditions.push(eq(groups.id, studentGroupId));
+      } else if (authUser.role === 'parent') {
+        const allowedGroupIds = await getAllowedGroupIdsForParent(db, authUser.id);
+        if (allowedGroupIds.length === 0) {
+          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
+          return;
+        }
+        conditions.push(inArray(groups.id, allowedGroupIds));
+      }
+
+      if (parsed.academicYear) {
+        conditions.push(eq(groups.academicYear, parsed.academicYear));
+      }
+
+      const whereClause = and(...conditions);
 
       const [groupRows, totalRows] = await Promise.all([
-        whereClause
-          ? db
-              .select(groupColumns)
-              .from(groups)
-              .where(whereClause)
-              .orderBy(asc(groups.gradeLevel), asc(groups.name))
-              .limit(parsed.limit)
-              .offset(parsed.offset)
-          : db
-              .select(groupColumns)
-              .from(groups)
-              .orderBy(asc(groups.gradeLevel), asc(groups.name))
-              .limit(parsed.limit)
-              .offset(parsed.offset),
-        whereClause
-          ? db.select({ total: count() }).from(groups).where(whereClause)
-          : db.select({ total: count() }).from(groups),
+        db
+          .select(groupColumns)
+          .from(groups)
+          .where(whereClause)
+          .orderBy(asc(groups.gradeLevel), asc(groups.name))
+          .limit(parsed.limit)
+          .offset(parsed.offset),
+        db.select({ total: count() }).from(groups).where(whereClause),
       ]);
 
       const groupIds = groupRows.map((g) => g.id);
@@ -128,6 +155,7 @@ groupsRouter.get(
 
 groupsRouter.post(
   '/',
+  requirePermission('groups.create', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ body: createGroupSchema }),
   async (req, res, next) => {
@@ -193,6 +221,7 @@ groupsRouter.post(
 
 groupsRouter.patch(
   '/:id',
+  requirePermission('groups.update', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ params: idParamSchema, body: updateGroupSchema }),
   async (req, res, next) => {
@@ -532,6 +561,7 @@ export async function hardDeleteGroupInTransaction(
 
 groupsRouter.delete(
   '/:id',
+  requirePermission('groups.delete', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ params: idParamSchema }),
   async (req, res, next) => {
@@ -560,21 +590,63 @@ groupsRouter.delete(
 
 groupsRouter.get(
   '/:id/students',
+  requirePermission('students.read', { legacyRoles: ['admin', 'teacher'] }),
   requireRole('admin', 'teacher'),
   validateRequest({ params: idParamSchema }),
   async (req, res, next) => {
     try {
       const db = getDb();
+      const authUser = req.authUser!;
       const { id } = idParamSchema.parse(req.params);
+
+      // Verify teacher group assignment BEFORE querying group or students (OD-01 / OD-08).
+      if (authUser.role === 'teacher') {
+        const assignedGroupIds = await resolveTeacherAssignedGroupIds(db, authUser.id);
+        if (!assignedGroupIds.includes(id)) {
+          res.status(403).json({ error: 'Access denied for this student group' });
+          return;
+        }
+      }
 
       const [group] = await db
         .select({ id: groups.id, name: groups.name })
         .from(groups)
-        .where(eq(groups.id, id))
+        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
         .limit(1);
 
       if (!group) {
         res.status(404).json({ error: 'Group not found' });
+        return;
+      }
+
+      if (authUser.role === 'teacher') {
+        const rows = await db
+          .select({
+            id: students.id,
+            groupId: students.groupId,
+            studentCode: students.studentCode,
+            fullName: users.fullName,
+          })
+          .from(students)
+          .innerJoin(users, eq(students.userId, users.id))
+          .where(eq(students.groupId, id))
+          .orderBy(asc(users.fullName));
+
+        const items: Array<{
+          id: string;
+          groupId: string | null;
+          groupName: string;
+          studentCode: string;
+          fullName: string;
+        }> = rows.map((row) => ({
+          id: row.id,
+          groupId: row.groupId,
+          groupName: group.name,
+          studentCode: row.studentCode,
+          fullName: row.fullName,
+        }));
+
+        res.json({ items });
         return;
       }
 
@@ -609,6 +681,7 @@ groupsRouter.get(
 
 groupsRouter.put(
   '/:id/students',
+  requirePermission('groups.assign_students', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ params: idParamSchema, body: assignGroupStudentsSchema }),
   async (req, res, next) => {

@@ -46,7 +46,7 @@ async function startServer(): Promise<void> {
   const app = express();
   const httpServer = http.createServer(app);
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', env.trustProxyHops);
 
   app.use(
     helmet({

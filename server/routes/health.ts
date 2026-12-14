@@ -100,12 +100,16 @@ const toggleConnectionSchema = z.object({
   detached: z.boolean(),
 });
 
+export function isDbToggleAllowed(nodeEnv: string): boolean {
+  return nodeEnv === 'development';
+}
+
 healthRouter.post(
   '/db/connection',
   validateRequest({ body: toggleConnectionSchema }),
   async (req, res) => {
-    if (env.isProduction) {
-      res.status(403).json({ error: 'Not allowed in production' });
+    if (!isDbToggleAllowed(env.nodeEnv)) {
+      res.status(403).json({ error: 'Not allowed outside development mode' });
       return;
     }
 

@@ -431,21 +431,68 @@ export const syncOperations = schoolhubSchema.table(
   ],
 );
 
+export const syncPublishState = schoolhubSchema.table('sync_publish_state', {
+  streamKey: varchar('stream_key', { length: 64 }).primaryKey(),
+  lastSeq: bigint('last_seq', { mode: 'bigint' }).default(sql`0`).notNull(),
+  minRetainedSeq: bigint('min_retained_seq', { mode: 'bigint' }).default(sql`0`).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+});
+
+export const syncEventRegistry = schoolhubSchema.table(
+  'sync_event_registry',
+  {
+    eventType: varchar('event_type', { length: 64 }).primaryKey(),
+    isStateChanging: boolean('is_state_changing').notNull(),
+    allowIgnorable: boolean('allow_ignorable').default(false).notNull(),
+    description: varchar('description', { length: 255 }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [index('sync_event_registry_allow_ignorable_idx').on(table.allowIgnorable)],
+);
+
 export const syncChangeLog = schoolhubSchema.table(
   'sync_change_log',
   {
-    changeId: bigint('change_id', { mode: 'bigint' }).primaryKey(),
-    txid: text('txid').notNull(),
+    eventId: uuid('event_id').defaultRandom().primaryKey(),
+    publishSeq: bigint('publish_seq', { mode: 'bigint' }).notNull().unique(),
     entityType: varchar('entity_type', { length: 64 }).notNull(),
     entityId: uuid('entity_id').notNull(),
-    operationType: varchar('operation_type', { length: 16 }).notNull(),
-    version: integer('version').notNull(),
-    recordSnapshot: jsonb('record_snapshot').$type<Record<string, unknown>>().notNull(),
-    changedAt: timestamp('changed_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    eventType: varchar('event_type', { length: 32 }).notNull(),
+    envelopeVersion: integer('envelope_version').default(1).notNull(),
+    eventSchemaVersion: integer('event_schema_version').default(1).notNull(),
+    ignorable: boolean('ignorable').default(false).notNull(),
+    entityVersion: integer('entity_version').notNull(),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    correlationId: varchar('correlation_id', { length: 128 }),
+    occurredAt: timestamp('occurred_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
   },
   (table) => [
-    index('sync_change_log_entity_cursor_idx').on(table.entityType, table.txid, table.changeId),
-    index('sync_change_log_entity_id_idx').on(table.entityType, table.entityId, table.changeId),
+    index('sync_change_log_publish_seq_idx').on(table.publishSeq),
+    index('sync_change_log_entity_seq_idx').on(table.entityType, table.entityId, table.publishSeq),
+    index('sync_change_log_occurred_at_idx').on(table.occurredAt),
+  ],
+);
+
+export const groupLifecycleAuditLogs = schoolhubSchema.table(
+  'group_lifecycle_audit_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    groupId: uuid('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'restrict' }),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    action: varchar('action', { length: 32 }).notNull(),
+    source: varchar('source', { length: 32 }).default('direct_sql').notNull(),
+    previousVersion: integer('previous_version').notNull(),
+    newVersion: integer('new_version').notNull(),
+    correlationId: varchar('correlation_id', { length: 128 }),
+    occurredAt: timestamp('occurred_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}).notNull(),
+  },
+  (table) => [
+    index('group_lifecycle_audit_logs_group_idx').on(table.groupId, table.occurredAt),
+    index('group_lifecycle_audit_logs_occurred_at_idx').on(table.occurredAt),
   ],
 );
 
