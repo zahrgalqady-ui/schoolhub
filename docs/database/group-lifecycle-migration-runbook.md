@@ -1,5 +1,5 @@
 # SchoolHub — Group Lifecycle, Archive & Outbox Migration Runbook
-**Phase:** R3.2.3-E3-P-I  
+**Phase:** R3.2.3-E3-P-J  
 **Target Migration:** `supabase/migrations/20261214000000_group_lifecycle_archive_and_outbox.sql`  
 **Status:** PREPARED DESIGN ONLY — NOT AUTHORIZED FOR EXECUTION  
 
@@ -30,60 +30,53 @@ Before any future authorized execution, an operator must perform read-only verif
 
 ---
 
-## 3. Fresh Installation Path (Outcome B: Requires Operator Reconciliation)
+## 3. Fresh Installation Path
 
-**Classification:** `FRESH INSTALLATION REQUIRES OPERATOR RECONCILIATION`  
-Because the repository contains no automated migration runner configuration or Supabase CLI config, and because superseded historical migration `20261212010000_sync_version_and_tombstones.sql` sorts lexicographically before `20261214000000`, a fresh installation requires explicit operator reconciliation of migration history:
-
-1. **Step 1:** Apply base schema `supabase/schema.sql` (`schoolhub.users`, `schoolhub.groups`, etc.).
-2. **Step 2:** Apply `supabase/migrations/20261212000000_create_sync_operations.sql` (creates `schoolhub.sync_operations`).
-3. **Step 3 (Operator History Reconciliation):** Reconcile migration history according to the deployed Supabase CLI version's supported procedure so `20261212010000` is marked skipped or replaced before applying `20261214000000`. (Alternatively, execute `20261214000000` directly via SQL).
-4. **Step 4:** Apply `supabase/migrations/20261214000000_group_lifecycle_archive_and_outbox.sql`. This runs atomically in a single `BEGIN; ... COMMIT;` transaction, verifies all prerequisites and catalog constraints, installs Gate E2 outbox/audit structures, transfers function ownership securely with version-aware ownership checks and temporary schema `CREATE` bounds, and executes Section 10 drift validation.
+**Classification:** `FRESH INSTALLATION REQUIRES OPERATOR RECONCILIATION — RUNNER NOT VERIFIED`  
+Because the repository contains no automated migration runner configuration or Supabase CLI config, and because superseded historical migration `20261212010000_sync_version_and_tombstones.sql` sorts lexicographically before `20261214000000`, fresh installations are strictly subject to operator reconciliation. Unapplied historical migrations cannot be silently bypassed or marked applied without executing their SQL.
 
 ---
 
-## 4. Existing Environment Upgrade Cases (Five-Case Migration Matrix)
+## 4. Five-Case Migration Matrix (Mandatory Baseline)
 
-| Case | History State | Legacy Schema State | PROCEED / STOP | Required Action & Data Preservation Rules |
+| Case | History State | Legacy Schema State | Decision / Rule | Required Action & Data Preservation Rules |
 |---|---|---|---|---|
-| **1** | Historical migration recorded as applied | Legacy `sync_change_log` exists and is empty (`0` rows) | **PROCEED** | Run target migration. It safely drops the empty legacy table/triggers/functions and installs Gate E2 structures. |
-| **2** | Historical migration recorded as applied | Legacy `sync_change_log` contains rows (`> 0` rows) | **STOP (Abort)** | Migration halts with exception. **Never drop non-empty historical records.** Operator must manually archive/rename legacy table before rerun. |
-| **3** | Historical migration not recorded as applied | Legacy objects absent | **PROCEED** | Apply `20261212000000` (if absent) and `20261214000000`. Do not assume runner ordering skips historical file. |
-| **4** | History records target/old migration as applied | Expected schema objects are absent | **STOP (Abort)** | Schema drift/divergence detected. Operator must investigate missing objects before proceeding. |
-| **5** | Historical migration not recorded as applied | Legacy objects present | **PROCEED only if empty (`0` rows); STOP if non-empty (`> 0` rows)** | If empty, migration cleans up legacy objects. If non-empty, stop to preserve data. |
+| **1** | Applied (`20261212010000`) | Legacy `sync_change_log` empty (`0` rows) | **Conditional PROCEED** | Run target migration after complete preflight. Safely drops empty legacy table/triggers/functions. |
+| **2** | Applied (`20261212010000`) | Legacy `sync_change_log` non-empty (`> 0` rows) | **STOP — Preserve Data** | Migration halts with exception. **Never drop non-empty historical records.** Operator archives/renames table first. |
+| **3** | Not applied | Legacy objects absent | **STOP — Operator Reconciliation** | Absence of legacy objects does NOT prove the runner will skip the historical migration. Operator reconciliation required. |
+| **4** | History says applied | Expected schema objects absent | **STOP — Investigate Drift** | Schema divergence detected. Operator must investigate missing objects before proceeding. |
+| **5** | Not applied | Legacy objects present | **STOP — Schema/History Reconciliation** | History and schema mismatch. Never drop or rename non-empty data as an automatic workaround. |
 
 **Recovery Rule:** Production recovery after archive/audit/sync events have been recorded is **forward-fix only**. Destructive rollback is prohibited.
 
 ---
 
-## 5. Complete 15 CHECK Constraint NULL-Safety Matrix
+## 5. Fifteen-Constraint DDL Evidence Matrix
 
-*Note on PostgreSQL Semantics:* PostgreSQL CHECK constraints reject a row only when the expression evaluates to `FALSE`. They accept both `TRUE` and `NULL` (`UNKNOWN`). To ensure complete NULL safety, all constrained columns in this migration are explicitly declared `NOT NULL`, guaranteeing that database-level nullability enforcement prevents NULL before CHECK evaluation.
-
-| # | Constraint Name | Table | Column(s) | NOT NULL Evidence | Expression | TRUE/FALSE/UNKNOWN Analysis | NULL-Safe? | Classification |
-|---|---|---|---|---|---|---|---|---|
-| 1 | `groups_version_positive_chk` | `groups` | `version` | `version INTEGER NOT NULL DEFAULT 1` | `version >= 1` | Rejects `< 1`; accepts `>= 1`; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 2 | `sync_operations_operation_id_len_chk` | `sync_operations` | `operation_id` | `operation_id VARCHAR(128) NOT NULL` | `char_length(operation_id) BETWEEN 1 AND 128` | Rejects invalid lengths; accepts valid; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 3 | `sync_operations_payload_hash_len_chk` | `sync_operations` | `payload_hash` | `payload_hash VARCHAR(64) NOT NULL` | `char_length(payload_hash) = 64` | Rejects non-64 hashes; accepts 64-char hashes; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 4 | `sync_operations_status_chk` | `sync_operations` | `status` | `status VARCHAR(24) NOT NULL` | `status IN (...)` | Rejects invalid statuses; accepts valid; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 5 | `sync_publish_state_last_seq_chk` | `sync_publish_state` | `last_seq` | `last_seq BIGINT NOT NULL` | `last_seq >= 0` | Rejects negative sequences; accepts `>= 0`; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 6 | `sync_publish_state_min_seq_chk` | `sync_publish_state` | `min_retained_seq` | `min_retained_seq BIGINT NOT NULL` | `min_retained_seq >= 0` | Rejects negative sequences; accepts `>= 0`; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 7 | `sync_event_registry_stateful_not_ignorable_chk` | `sync_event_registry` | `allow_ignorable`, `is_state_changing` | `allow_ignorable BOOLEAN NOT NULL`, `is_state_changing BOOLEAN NOT NULL` | `NOT (allow_ignorable AND is_state_changing)` | Rejects state-changing ignorable events; columns NOT NULL forbid NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 8 | `sync_change_log_publish_seq_chk` | `sync_change_log` | `publish_seq` | `publish_seq BIGINT NOT NULL UNIQUE` | `publish_seq >= 1` | Rejects `< 1`; accepts `>= 1`; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 9 | `sync_change_log_envelope_version_chk` | `sync_change_log` | `envelope_version` | `envelope_version INTEGER NOT NULL` | `envelope_version >= 1` | Rejects `< 1`; accepts `>= 1`; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 10 | `sync_change_log_schema_version_chk` | `sync_change_log` | `event_schema_version` | `event_schema_version INTEGER NOT NULL` | `event_schema_version >= 1` | Rejects `< 1`; accepts `>= 1`; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 11 | `sync_change_log_entity_version_chk` | `sync_change_log` | `entity_version` | `entity_version INTEGER NOT NULL` | `entity_version >= 1` | Rejects `< 1`; accepts `>= 1`; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 12 | `sync_change_log_lifecycle_not_ignorable_chk` | `sync_change_log` | `ignorable`, `event_type` | `ignorable BOOLEAN NOT NULL`, `event_type VARCHAR(32) NOT NULL` | `NOT (ignorable AND event_type IN (...))` | Rejects ignorable lifecycle events; columns NOT NULL forbid NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 13 | `group_lifecycle_audit_action_chk` | `group_lifecycle_audit_logs` | `action` | `action VARCHAR(32) NOT NULL` | `action IN ('GROUP_ARCHIVED', 'GROUP_RESTORED')` | Rejects invalid actions; accepts valid; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 14 | `group_lifecycle_audit_source_chk` | `group_lifecycle_audit_logs` | `source` | `source VARCHAR(32) NOT NULL` | `source IN ('api', 'legacy_delete', 'direct_sql')` | Rejects invalid sources; accepts valid; column NOT NULL forbids NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
-| 15 | `group_lifecycle_audit_version_progression_chk` | `group_lifecycle_audit_logs` | `previous_version`, `new_version` | `previous_version INTEGER NOT NULL`, `new_version INTEGER NOT NULL` | `previous_version >= 1 AND new_version = previous_version + 1` | Rejects invalid progression; columns NOT NULL forbid NULL | Yes | `NULL-SAFE — NOT NULL ENFORCED` |
+| # | Constraint | Table | Column | Actual DDL | NOT NULL | Evidence | Result |
+|---|---|---|---|---|---|---|---|
+| 1 | `groups_version_positive_chk` | `groups` | `version` | `version INTEGER NOT NULL DEFAULT 1` | YES | Line 141 (`ALTER TABLE groups ADD COLUMN ... version INTEGER NOT NULL`) | `VERIFIED` |
+| 2 | `sync_operations_operation_id_len_chk` | `sync_operations` | `operation_id` | `operation_id VARCHAR(128) NOT NULL` | YES | Line 164 (`CREATE TABLE sync_operations ... operation_id VARCHAR(128) NOT NULL`) | `VERIFIED` |
+| 3 | `sync_operations_payload_hash_len_chk` | `sync_operations` | `payload_hash` | `payload_hash VARCHAR(64) NOT NULL` | YES | Line 168 (`CREATE TABLE sync_operations ... payload_hash VARCHAR(64) NOT NULL`) | `VERIFIED` |
+| 4 | `sync_operations_status_chk` | `sync_operations` | `status` | `status VARCHAR(24) NOT NULL DEFAULT 'processing'` | YES | Line 169 (`CREATE TABLE sync_operations ... status VARCHAR(24) NOT NULL`) | `VERIFIED` |
+| 5 | `sync_publish_state_last_seq_chk` | `sync_publish_state` | `last_seq` | `last_seq BIGINT NOT NULL DEFAULT 0` | YES | Line 237 (`CREATE TABLE sync_publish_state ... last_seq BIGINT NOT NULL`) | `VERIFIED` |
+| 6 | `sync_publish_state_min_seq_chk` | `sync_publish_state` | `min_retained_seq` | `min_retained_seq BIGINT NOT NULL DEFAULT 0` | YES | Line 238 (`CREATE TABLE sync_publish_state ... min_retained_seq BIGINT NOT NULL`) | `VERIFIED` |
+| 7 | `sync_event_registry_stateful_not_ignorable_chk` | `sync_event_registry` | `allow_ignorable`, `is_state_changing` | `is_state_changing BOOLEAN NOT NULL`, `allow_ignorable BOOLEAN NOT NULL` | YES | Lines 253–254 (`CREATE TABLE sync_event_registry ... BOOLEAN NOT NULL`) | `VERIFIED` |
+| 8 | `sync_change_log_publish_seq_chk` | `sync_change_log` | `publish_seq` | `publish_seq BIGINT NOT NULL UNIQUE` | YES | Line 276 (`CREATE TABLE sync_change_log ... publish_seq BIGINT NOT NULL UNIQUE`) | `VERIFIED` |
+| 9 | `sync_change_log_envelope_version_chk` | `sync_change_log` | `envelope_version` | `envelope_version INTEGER NOT NULL DEFAULT 1` | YES | Line 280 (`CREATE TABLE sync_change_log ... envelope_version INTEGER NOT NULL`) | `VERIFIED` |
+| 10 | `sync_change_log_schema_version_chk` | `sync_change_log` | `event_schema_version` | `event_schema_version INTEGER NOT NULL DEFAULT 1` | YES | Line 281 (`CREATE TABLE sync_change_log ... event_schema_version INTEGER NOT NULL`) | `VERIFIED` |
+| 11 | `sync_change_log_entity_version_chk` | `sync_change_log` | `entity_version` | `entity_version INTEGER NOT NULL` | YES | Line 283 (`CREATE TABLE sync_change_log ... entity_version INTEGER NOT NULL`) | `VERIFIED` |
+| 12 | `sync_change_log_lifecycle_not_ignorable_chk` | `sync_change_log` | `ignorable`, `event_type` | `ignorable BOOLEAN NOT NULL`, `event_type VARCHAR(32) NOT NULL` | YES | Lines 279, 282 (`CREATE TABLE sync_change_log ... NOT NULL`) | `VERIFIED` |
+| 13 | `group_lifecycle_audit_action_chk` | `group_lifecycle_audit_logs` | `action` | `action VARCHAR(32) NOT NULL` | YES | Line 346 (`CREATE TABLE group_lifecycle_audit_logs ... action VARCHAR(32) NOT NULL`) | `VERIFIED` |
+| 14 | `group_lifecycle_audit_source_chk` | `group_lifecycle_audit_logs` | `source` | `source VARCHAR(32) NOT NULL DEFAULT 'direct_sql'` | YES | Line 347 (`CREATE TABLE group_lifecycle_audit_logs ... source VARCHAR(32) NOT NULL`) | `VERIFIED` |
+| 15 | `group_lifecycle_audit_version_progression_chk` | `group_lifecycle_audit_logs` | `previous_version`, `new_version` | `previous_version INTEGER NOT NULL`, `new_version INTEGER NOT NULL` | YES | Lines 348–349 (`CREATE TABLE group_lifecycle_audit_logs ... INTEGER NOT NULL`) | `VERIFIED` |
 
 ---
 
 ## 6. Execution Authorization Boundaries
 
-- **Preparation Phase:** Current state. Read-only design inspection and migration file correction only.
-- **Execution Phase:** Strictly prohibited without separate explicit owner approval.
+- **Preparation Phase:** Current state. Read-only design inspection and runbook correction only. Target migration file MUST NOT be modified.
+- **Execution Phase:** Strictly prohibited without separate explicit owner approval. This runbook is preparation only; it does not authorize SQL execution, migration execution, migration-history changes, or production deployment.
 - **RBAC Mode:** Must remain `legacy` throughout.
 
 ---

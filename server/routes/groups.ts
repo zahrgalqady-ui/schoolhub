@@ -2,10 +2,12 @@ import { and, asc, count, eq, inArray, isNull, notInArray, or, sql } from 'drizz
 import { Router } from 'express';
 import { z } from 'zod';
 import {
+  archiveGroupSchema,
   assignGroupStudentsSchema,
   createGroupSchema,
   idParamSchema,
   paginationQuerySchema,
+  restoreGroupSchema,
   updateGroupSchema,
   type GroupDto,
   type GroupStudentDto,
@@ -20,6 +22,14 @@ import {
 import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
+import {
+  archiveGroup,
+  restoreGroup,
+  softDeleteGroup,
+  GroupNotFoundError,
+  GroupVersionConflictError,
+  GroupConflictError,
+} from '../services/groupLifecycleService.ts';
 import {
   academicYears,
   announcements,
@@ -302,6 +312,69 @@ groupsRouter.patch(
   },
 );
 
+groupsRouter.post(
+  '/:id/archive',
+  requirePermission('groups.archive', { legacyRoles: ['admin'] }),
+  requireRole('admin'),
+  validateRequest({ params: idParamSchema, body: archiveGroupSchema }),
+  async (req, res, next) => {
+    try {
+      const db = getDb();
+      const { id } = idParamSchema.parse(req.params);
+      const { expectedVersion } = archiveGroupSchema.parse(req.body);
+
+      const result = await archiveGroup(db, id, expectedVersion);
+      res.json(result);
+    } catch (error) {
+      if (error instanceof GroupNotFoundError) {
+        res.status(404).json({ error: error.message });
+        return;
+      }
+      if (error instanceof GroupVersionConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof GroupConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+groupsRouter.post(
+  '/:id/restore',
+  requirePermission('groups.restore', { legacyRoles: ['admin'] }),
+  requireRole('admin'),
+  validateRequest({ params: idParamSchema, body: restoreGroupSchema }),
+  async (req, res, next) => {
+    try {
+      const db = getDb();
+      const { id } = idParamSchema.parse(req.params);
+      const { expectedVersion } = restoreGroupSchema.parse(req.body);
+
+      const result = await restoreGroup(db, id, expectedVersion);
+      res.json(result);
+    } catch (error) {
+      if (error instanceof GroupNotFoundError) {
+        res.status(404).json({ error: error.message });
+        return;
+      }
+      if (error instanceof GroupVersionConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof GroupConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+
 /**
  * Comprehensive transactional Hard Delete for a group and all exclusively owned
  * dependent records (students, their attendance, parent-student links, lessons,
@@ -561,26 +634,22 @@ export async function hardDeleteGroupInTransaction(
 
 groupsRouter.delete(
   '/:id',
-  requirePermission('groups.delete', { legacyRoles: ['admin'] }),
+  requirePermission('groups.archive', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ params: idParamSchema }),
   async (req, res, next) => {
     try {
       const db = getDb();
       const { id } = idParamSchema.parse(req.params);
-      const result = await hardDeleteGroupInTransaction(db, id);
-
-      if (result.notFound) {
-        res.status(404).json({ error: 'Group not found' });
+      const result = await softDeleteGroup(db, id);
+      res.json(result);
+    } catch (error) {
+      if (error instanceof GroupNotFoundError) {
+        res.status(404).json({ error: error.message });
         return;
       }
-
-      res.json({ ok: true, id, deleted: result.deleted });
-    } catch (error) {
-      if (getPgErrorCode(error) === '23503') {
-        res.status(409).json({
-          error: 'Cannot delete this group due to remaining referenced records',
-        });
+      if (error instanceof GroupConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
         return;
       }
       next(error);
