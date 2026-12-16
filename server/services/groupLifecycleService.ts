@@ -1,6 +1,43 @@
-import { and, eq, isNull, ne } from 'drizzle-orm';
+import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../db.ts';
 import { academicYears, groups, timetableEntries } from '../schema.ts';
+
+export type LifecycleSource = 'api' | 'legacy_delete' | 'direct_sql';
+
+export interface LifecycleContext {
+  actorUserId?: string | null;
+  correlationId?: string | null;
+  source?: LifecycleSource;
+}
+
+export type GroupLifecycleTx = Parameters<Parameters<AppDatabase['transaction']>[0]>[0];
+
+/**
+ * Sets transaction-local PostgreSQL GUC variables (`is_local = true`, equivalent
+ * to `SET LOCAL`) inside the active transaction so the Gate E2 `groups_after_write_fn`
+ * trigger records accurate attribution without leaking state across pooled connections.
+ *
+ * NOTE: These settings are strictly for audit/trace attribution, NEVER authorization.
+ */
+export async function setLifecycleContext(
+  tx: GroupLifecycleTx,
+  context?: LifecycleContext,
+): Promise<void> {
+  const actorUserId = context?.actorUserId?.trim() ?? '';
+  const correlationId = context?.correlationId?.trim().slice(0, 128) ?? '';
+  const source: LifecycleSource =
+    context?.source === 'api' || context?.source === 'legacy_delete'
+      ? context.source
+      : 'direct_sql';
+
+  if (typeof tx.execute !== 'function') {
+    return;
+  }
+
+  await tx.execute(sql`SELECT pg_catalog.set_config('schoolhub.actor_user_id', ${actorUserId}, true)`);
+  await tx.execute(sql`SELECT pg_catalog.set_config('schoolhub.correlation_id', ${correlationId}, true)`);
+  await tx.execute(sql`SELECT pg_catalog.set_config('schoolhub.lifecycle_source', ${source}, true)`);
+}
 
 export class GroupNotFoundError extends Error {
   public readonly statusCode = 404;
@@ -45,88 +82,104 @@ export interface GroupLifecycleResult {
   };
 }
 
+export async function archiveGroupInTx(
+  tx: GroupLifecycleTx,
+  groupId: string,
+  expectedVersion: number,
+  context?: LifecycleContext,
+): Promise<GroupLifecycleResult> {
+  if (context) {
+    await setLifecycleContext(tx, context);
+  }
+
+  const [target] = await tx
+    .select()
+    .from(groups)
+    .where(eq(groups.id, groupId))
+    .for('update')
+    .limit(1);
+
+  if (!target) {
+    throw new GroupNotFoundError('Group not found');
+  }
+
+  // Idempotency: if already archived, return 200 no-op without changing version or updated_at
+  if (target.deletedAt !== null) {
+    return {
+      ok: true,
+      action: 'NO_OP',
+      group: {
+        id: target.id,
+        name: target.name,
+        gradeLevel: target.gradeLevel,
+        academicYearId: target.academicYearId ?? null,
+        academicYear: target.academicYear,
+        version: target.version,
+        deletedAt: target.deletedAt.toISOString(),
+        createdAt: target.createdAt.toISOString(),
+        updatedAt: target.updatedAt.toISOString(),
+      },
+    };
+  }
+
+  // Version validation check
+  if (target.version !== expectedVersion) {
+    throw new GroupVersionConflictError(
+      `Expected version ${expectedVersion}, but current group version is ${target.version}`,
+    );
+  }
+
+  const now = new Date();
+  const [updated] = await tx
+    .update(groups)
+    .set({
+      deletedAt: now,
+      // Trigger groups_before_write_fn will increment version and update updated_at atomically
+    })
+    .where(eq(groups.id, groupId))
+    .returning();
+
+  if (!updated) {
+    throw new Error('Failed to archive group');
+  }
+
+  return {
+    ok: true,
+    action: 'ARCHIVED',
+    group: {
+      id: updated.id,
+      name: updated.name,
+      gradeLevel: updated.gradeLevel,
+      academicYearId: updated.academicYearId ?? null,
+      academicYear: updated.academicYear,
+      version: updated.version,
+      deletedAt: updated.deletedAt ? updated.deletedAt.toISOString() : null,
+      createdAt: updated.createdAt.toISOString(),
+      updatedAt: updated.updatedAt.toISOString(),
+    },
+  };
+}
+
 export async function archiveGroup(
   db: AppDatabase,
   groupId: string,
   expectedVersion: number,
+  context?: LifecycleContext,
 ): Promise<GroupLifecycleResult> {
-  return db.transaction(async (tx) => {
-    const [target] = await tx
-      .select()
-      .from(groups)
-      .where(eq(groups.id, groupId))
-      .for('update')
-      .limit(1);
-
-    if (!target) {
-      throw new GroupNotFoundError('Group not found');
-    }
-
-    // Idempotency: if already archived, return 200 no-op without changing version or updated_at
-    if (target.deletedAt !== null) {
-      return {
-        ok: true,
-        action: 'NO_OP',
-        group: {
-          id: target.id,
-          name: target.name,
-          gradeLevel: target.gradeLevel,
-          academicYearId: target.academicYearId ?? null,
-          academicYear: target.academicYear,
-          version: target.version,
-          deletedAt: target.deletedAt.toISOString(),
-          createdAt: target.createdAt.toISOString(),
-          updatedAt: target.updatedAt.toISOString(),
-        },
-      };
-    }
-
-    // Version validation check
-    if (target.version !== expectedVersion) {
-      throw new GroupVersionConflictError(
-        `Expected version ${expectedVersion}, but current group version is ${target.version}`,
-      );
-    }
-
-    const now = new Date();
-    const [updated] = await tx
-      .update(groups)
-      .set({
-        deletedAt: now,
-        // Trigger groups_before_write_fn will increment version and update updated_at atomically
-      })
-      .where(eq(groups.id, groupId))
-      .returning();
-
-    if (!updated) {
-      throw new Error('Failed to archive group');
-    }
-
-    return {
-      ok: true,
-      action: 'ARCHIVED',
-      group: {
-        id: updated.id,
-        name: updated.name,
-        gradeLevel: updated.gradeLevel,
-        academicYearId: updated.academicYearId ?? null,
-        academicYear: updated.academicYear,
-        version: updated.version,
-        deletedAt: updated.deletedAt ? updated.deletedAt.toISOString() : null,
-        createdAt: updated.createdAt.toISOString(),
-        updatedAt: updated.updatedAt.toISOString(),
-      },
-    };
-  });
+  return db.transaction(async (tx) => archiveGroupInTx(tx, groupId, expectedVersion, context));
 }
 
-export async function restoreGroup(
-  db: AppDatabase,
+export async function restoreGroupInTx(
+  tx: GroupLifecycleTx,
   groupId: string,
   expectedVersion: number,
+  context?: LifecycleContext,
 ): Promise<GroupLifecycleResult> {
-  return db.transaction(async (tx) => {
-    const [target] = await tx
+  if (context) {
+    await setLifecycleContext(tx, context);
+  }
+
+  const [target] = await tx
       .select()
       .from(groups)
       .where(eq(groups.id, groupId))
@@ -264,16 +317,28 @@ export async function restoreGroup(
         updatedAt: updated.updatedAt.toISOString(),
       },
     };
-  });
 }
 
-export async function softDeleteGroup(
+export async function restoreGroup(
   db: AppDatabase,
   groupId: string,
-  expectedVersion?: number,
+  expectedVersion: number,
+  context?: LifecycleContext,
 ): Promise<GroupLifecycleResult> {
-  return db.transaction(async (tx) => {
-    const [target] = await tx
+  return db.transaction(async (tx) => restoreGroupInTx(tx, groupId, expectedVersion, context));
+}
+
+export async function softDeleteGroupInTx(
+  tx: GroupLifecycleTx,
+  groupId: string,
+  expectedVersion?: number,
+  context?: LifecycleContext,
+): Promise<GroupLifecycleResult> {
+  if (context) {
+    await setLifecycleContext(tx, context);
+  }
+
+  const [target] = await tx
       .select()
       .from(groups)
       .where(eq(groups.id, groupId))
@@ -336,5 +401,13 @@ export async function softDeleteGroup(
         updatedAt: updated.updatedAt.toISOString(),
       },
     };
-  });
+}
+
+export async function softDeleteGroup(
+  db: AppDatabase,
+  groupId: string,
+  expectedVersion?: number,
+  context?: LifecycleContext,
+): Promise<GroupLifecycleResult> {
+  return db.transaction(async (tx) => softDeleteGroupInTx(tx, groupId, expectedVersion, context));
 }

@@ -168,7 +168,8 @@ export class ConflictResolver {
       };
     }
 
-    // R7: Local deleted while remote edit is present
+    // R7: Local deleted/archived while remote edit or server-authorized restore is present.
+    // Never silently un-archive locally; require explicit review or server authority.
     if (localDeleted && !remoteDeleted) {
       if (strategy === 'server_wins') {
         return {

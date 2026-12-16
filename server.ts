@@ -24,7 +24,12 @@ import { attendanceRouter } from './server/routes/attendance.ts';
 import { authRouter } from './server/routes/auth.ts';
 import { dashboardRouter } from './server/routes/dashboard.ts';
 import { groupsRouter } from './server/routes/groups.ts';
-import { healthRouter, toSafeHealthReason } from './server/routes/health.ts';
+import {
+  createReadinessMiddleware,
+  healthRouter,
+  setStartupReadiness,
+  toSafeHealthReason,
+} from './server/routes/health.ts';
 import { jobsRouter } from './server/routes/jobs.ts';
 import { lessonsRouter } from './server/routes/lessons.ts';
 import { messagesRouter } from './server/routes/messages.ts';
@@ -60,9 +65,9 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: '1mb' }));
   app.use(requestLogger);
   app.use('/api', verifyCsrfOnMutation);
-  app.use('/api', attachSession);
-
   app.use('/api/health', healthRouter);
+  app.use('/api', createReadinessMiddleware());
+  app.use('/api', attachSession);
   app.use('/api/auth', authRouter);
   app.use('/api/users', usersRouter);
   app.use('/api/academic-years', academicYearsRouter);
@@ -147,28 +152,35 @@ async function startServer(): Promise<void> {
     res.status(500).json({ error: 'Internal server error' });
   });
 
-  if (isDatabaseConfigured()) {
-    try {
-      await ensureSchemaApplied();
-      await ensureBaseRoles();
-      await ensureInitialAdminFromEnv();
-      setLastStartupDbReason(null);
-    } catch (error) {
-      const detailed = formatDbError(error);
-      if (!env.isProduction && isDbConnectivityError(error)) {
-        const safeReason = toSafeHealthReason(detailed);
-        await setDbDetached(true);
-        setLastStartupDbReason(safeReason);
-        console.info('[SchoolHub] UI Preview Mode active (database connection pending).');
-      } else {
-        console.warn('[SchoolHub] Startup initialization warning:', detailed);
-      }
-    }
-  }
-
   httpServer.listen(env.port, '0.0.0.0', () => {
     console.info(`[SchoolHub] Server listening on http://0.0.0.0:${env.port} (${env.nodeEnv})`);
   });
+
+  if (isDatabaseConfigured()) {
+    setStartupReadiness('pending', null);
+    void (async () => {
+      try {
+        await ensureSchemaApplied();
+        await ensureBaseRoles();
+        await ensureInitialAdminFromEnv();
+        setLastStartupDbReason(null);
+        setStartupReadiness('ready', null);
+      } catch (error) {
+        const detailed = formatDbError(error);
+        const safeReason = toSafeHealthReason(detailed);
+        setLastStartupDbReason(safeReason);
+        setStartupReadiness('failed', safeReason);
+        if (!env.isProduction && isDbConnectivityError(error)) {
+          await setDbDetached(true);
+          console.info('[SchoolHub] UI Preview Mode active (database connection pending).');
+        } else {
+          console.warn('[SchoolHub] Startup initialization warning:', detailed);
+        }
+      }
+    })();
+  } else {
+    setStartupReadiness('failed', 'DATABASE_URL is not configured.');
+  }
 }
 
 void startServer();

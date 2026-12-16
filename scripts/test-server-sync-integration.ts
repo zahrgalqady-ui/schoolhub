@@ -229,7 +229,7 @@ async function main(): Promise<void> {
         operationId: string;
         entityType: string;
         entityId: string;
-        operationType: 'INSERT' | 'UPDATE' | 'DELETE';
+        operationType: 'INSERT' | 'UPDATE' | 'DELETE' | 'ARCHIVE' | 'RESTORE';
         payload: Record<string, unknown>;
         baseVersion?: number | null;
       },

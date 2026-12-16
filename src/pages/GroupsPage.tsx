@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, Pencil, Plus, Trash2, UsersRound, X } from 'lucide-react';
+import { AlertCircle, Pencil, Plus, RefreshCw, Trash2, UsersRound, WifiOff, X } from 'lucide-react';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
@@ -15,6 +15,8 @@ import {
 } from '../../shared/schemas.ts';
 import { Layout } from '../components/Layout.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
+import { useSync } from '../contexts/SyncContext.tsx';
+import { groupRepo } from '../core/repositories/repositories.ts';
 import { ApiError, apiRequest } from '../lib/api.ts';
 
 const PAGE_LIMIT = 12;
@@ -86,8 +88,10 @@ const INITIAL_PREVIEW_STUDENTS: GroupStudentDto[] = [
 export function GroupsPage() {
   const { t } = useTranslation();
   const { user, isPreviewMode } = useAuth();
+  const sync = useSync();
   const queryClient = useQueryClient();
   const isAdmin = user?.role === 'admin';
+  const useOfflineSync = sync.enabled && !isPreviewMode && Boolean(user?.id);
 
   const [offset, setOffset] = useState(0);
   const [yearFilter, setYearFilter] = useState<string>('all');
@@ -281,6 +285,39 @@ export function GroupsPage() {
       return;
     }
 
+    if (useOfflineSync && user) {
+      try {
+        const now = new Date().toISOString();
+        const existingLocal = editingGroup ? await groupRepo.findById(editingGroup.id, user.id) : null;
+        await groupRepo.save(
+          {
+            id: editingGroup?.id ?? crypto.randomUUID(),
+            name: values.name,
+            grade_level: values.gradeLevel,
+            academic_year_id: values.academicYearId ?? existingLocal?.academic_year_id ?? '',
+            academic_year: values.academicYear,
+            created_at: existingLocal?.created_at ?? editingGroup?.createdAt ?? now,
+            updated_at: now,
+            deleted_at: null,
+            device_id: existingLocal?.device_id ?? 'browser-web-client',
+          },
+          user.id,
+        );
+        void queryClient.invalidateQueries({ queryKey: ['groups'] });
+        await sync.refreshStats();
+        if (sync.isOnline) {
+          void sync.triggerSync();
+        }
+        setIsGroupModalOpen(false);
+        setEditingGroup(null);
+        setFormError(null);
+        form.reset();
+      } catch (error) {
+        setFormError(error instanceof Error ? error.message : t('common.error'));
+      }
+      return;
+    }
+
     try {
       await saveGroupMutation.mutateAsync(values);
     } catch (error) {
@@ -336,6 +373,25 @@ export function GroupsPage() {
       setGroupPendingDelete(null);
       return;
     }
+    if (useOfflineSync && user) {
+      void (async () => {
+        try {
+          await groupRepo.remove(targetId, user.id);
+          setActionError(null);
+          setGroupPendingDelete(null);
+          void queryClient.invalidateQueries({ queryKey: ['groups'] });
+          void queryClient.invalidateQueries({ queryKey: ['students'] });
+          await sync.refreshStats();
+          if (sync.isOnline) {
+            void sync.triggerSync();
+          }
+        } catch (error) {
+          setGroupPendingDelete(null);
+          setActionError(error instanceof Error ? error.message : t('common.error'));
+        }
+      })();
+      return;
+    }
     void deleteGroupMutation.mutate(targetId);
   };
 
@@ -383,6 +439,125 @@ export function GroupsPage() {
             </button>
           )}
         </div>
+
+        {sync.enabled && !isPreviewMode && (
+          <div className="space-y-2">
+            {(sync.schemaNotMigrated ||
+              !sync.isOnline ||
+              sync.isSyncing ||
+              sync.pendingCount > 0 ||
+              sync.failedCount > 0 ||
+              sync.conflictCount > 0 ||
+              sync.lastError) && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-4 py-2.5 text-xs text-slate-700 dark:text-slate-200"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {!sync.isOnline && <WifiOff className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />}
+                  {sync.isSyncing && <RefreshCw className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" aria-hidden="true" />}
+                  {!sync.isOnline && <span className="font-medium">Offline mode — changes queued locally</span>}
+                  {sync.schemaNotMigrated && (
+                    <span className="font-medium text-amber-700 dark:text-amber-300">
+                      Server sync schema not migrated yet (503). Pending changes are preserved safely.
+                    </span>
+                  )}
+                  {sync.isOnline && !sync.schemaNotMigrated && sync.isSyncing && <span>Syncing…</span>}
+                  {sync.pendingCount > 0 && (
+                    <span className="tabular-nums text-slate-600 dark:text-slate-300">
+                      {sync.pendingCount} pending
+                    </span>
+                  )}
+                  {sync.failedCount > 0 && (
+                    <span className="tabular-nums font-medium text-red-700 dark:text-red-300">
+                      {sync.failedCount} failed
+                    </span>
+                  )}
+                  {sync.conflictCount > 0 && (
+                    <span className="tabular-nums font-medium text-amber-700 dark:text-amber-300">
+                      {sync.conflictCount} conflicts
+                    </span>
+                  )}
+                  {sync.lastError && !sync.schemaNotMigrated && (
+                    <span className="text-red-700 dark:text-red-300">{sync.lastError}</span>
+                  )}
+                </div>
+                {sync.isOnline && (
+                  <button
+                    type="button"
+                    disabled={sync.isSyncing}
+                    onClick={() => void sync.triggerSync()}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                    <span>Sync now</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {sync.unresolvedConflicts.map((conflict) => (
+              <div
+                key={conflict.id}
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+              >
+                <span>
+                  Sync conflict on {conflict.entity_type} <span className="font-mono">{conflict.entity_id.slice(0, 8)}</span>
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void sync.resolveConflictKeepRemote(conflict.id)}
+                    className="rounded-md border border-amber-300 dark:border-amber-800 px-2.5 py-1 font-medium hover:bg-amber-100 dark:hover:bg-amber-900/50"
+                  >
+                    Keep Remote
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void sync.resolveConflictKeepLocal(conflict.id).catch((err) => {
+                        setActionError(err instanceof Error ? err.message : t('common.error'));
+                      });
+                    }}
+                    className="rounded-md bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-1 font-medium"
+                  >
+                    Keep Local
+                  </button>
+                </div>
+              </div>
+            ))}
+
+            {sync.failedOperations.map((op) => (
+              <div
+                key={op.operation_id}
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-4 py-2.5 text-xs text-red-900 dark:text-red-200"
+              >
+                <span>
+                  Failed {op.operation_type} on {op.entity_type} <span className="font-mono">{op.entity_id.slice(0, 8)}</span>
+                  {op.error_message ? `: ${op.error_message}` : ''}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void sync.retryFailed(op.operation_id)}
+                    className="rounded-md border border-red-300 dark:border-red-800 px-2.5 py-1 font-medium hover:bg-red-100 dark:hover:bg-red-900/50"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void sync.discardFailed(op.operation_id)}
+                    className="rounded-md bg-red-600 hover:bg-red-700 text-white px-2.5 py-1 font-medium"
+                  >
+                    Discard
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {actionError && (
           <div
@@ -796,7 +971,7 @@ export function GroupsPage() {
           </div>
         </div>
       )}
-      {/* Permanent Group Hard-Delete Confirmation Modal */}
+      {/* Recoverable Group Soft-Archive Confirmation Modal */}
       {groupPendingDelete && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
@@ -804,15 +979,15 @@ export function GroupsPage() {
           aria-modal="true"
           aria-labelledby="delete-group-modal-title"
         >
-          <div className="w-full max-w-md rounded-xl border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-900 p-6 space-y-4">
+          <div className="w-full max-w-md rounded-xl border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-slate-900 p-6 space-y-4">
             <div className="flex items-start justify-between gap-4">
               <div className="flex items-start gap-3">
-                <AlertCircle className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <AlertCircle className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <h2
                   id="delete-group-modal-title"
                   className="text-base font-semibold text-slate-900 dark:text-slate-100"
                 >
-                  {t('groups.deleteConfirmTitle', { name: groupPendingDelete.name })}
+                  Archive group &ldquo;{groupPendingDelete.name}&rdquo;?
                 </h2>
               </div>
               <button
@@ -827,7 +1002,10 @@ export function GroupsPage() {
             </div>
 
             <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-              {t('groups.deleteConfirmBody', { count: groupPendingDelete.studentCount })}
+              This group will be soft-archived (not permanently deleted) and can be restored later by an administrator on the server.{' '}
+              {groupPendingDelete.studentCount > 0
+                ? `${groupPendingDelete.studentCount} linked student record(s) remain preserved.`
+                : ''}
             </p>
 
             <div className="flex items-center justify-end gap-2 pt-2">
@@ -843,11 +1021,9 @@ export function GroupsPage() {
                 type="button"
                 disabled={!isPreviewMode && deleteGroupMutation.isPending}
                 onClick={handleConfirmDeleteGroup}
-                className="rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 px-4 py-2 text-sm font-semibold text-white"
+                className="rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 px-4 py-2 text-sm font-semibold text-white"
               >
-                {!isPreviewMode && deleteGroupMutation.isPending
-                  ? t('groups.deleting')
-                  : t('groups.deleteConfirmAction')}
+                {!isPreviewMode && deleteGroupMutation.isPending ? 'Archiving…' : 'Archive group'}
               </button>
             </div>
           </div>

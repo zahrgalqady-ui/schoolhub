@@ -322,8 +322,16 @@ groupsRouter.post(
       const db = getDb();
       const { id } = idParamSchema.parse(req.params);
       const { expectedVersion } = archiveGroupSchema.parse(req.body);
+      const correlationId =
+        typeof req.headers['x-correlation-id'] === 'string'
+          ? req.headers['x-correlation-id']
+          : null;
 
-      const result = await archiveGroup(db, id, expectedVersion);
+      const result = await archiveGroup(db, id, expectedVersion, {
+        actorUserId: req.authUser?.id ?? null,
+        correlationId,
+        source: 'api',
+      });
       res.json(result);
     } catch (error) {
       if (error instanceof GroupNotFoundError) {
@@ -353,8 +361,16 @@ groupsRouter.post(
       const db = getDb();
       const { id } = idParamSchema.parse(req.params);
       const { expectedVersion } = restoreGroupSchema.parse(req.body);
+      const correlationId =
+        typeof req.headers['x-correlation-id'] === 'string'
+          ? req.headers['x-correlation-id']
+          : null;
 
-      const result = await restoreGroup(db, id, expectedVersion);
+      const result = await restoreGroup(db, id, expectedVersion, {
+        actorUserId: req.authUser?.id ?? null,
+        correlationId,
+        source: 'api',
+      });
       res.json(result);
     } catch (error) {
       if (error instanceof GroupNotFoundError) {
@@ -641,7 +657,16 @@ groupsRouter.delete(
     try {
       const db = getDb();
       const { id } = idParamSchema.parse(req.params);
-      const result = await softDeleteGroup(db, id);
+      const correlationId =
+        typeof req.headers['x-correlation-id'] === 'string'
+          ? req.headers['x-correlation-id']
+          : null;
+
+      const result = await softDeleteGroup(db, id, undefined, {
+        actorUserId: req.authUser?.id ?? null,
+        correlationId,
+        source: 'legacy_delete',
+      });
       res.json(result);
     } catch (error) {
       if (error instanceof GroupNotFoundError) {

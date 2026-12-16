@@ -46,8 +46,22 @@ export async function coalesceQueuedEntityOperations(
 
   const sorted = [...queuedForEntity].sort(compareBySeq);
   const earliest = sorted[0];
+  const hasRestore = sorted.some((op) => op.operation_type === 'RESTORE');
+  if (hasRestore) {
+    throw new Error(
+      'Local RESTORE operations are forbidden; restore must be explicitly authorized online by the server.',
+    );
+  }
+  const hasArchive = sorted.some((op) => op.operation_type === 'ARCHIVE');
+  const hasDelete = sorted.some((op) => op.operation_type === 'DELETE');
   const hasInsert = sorted.some((op) => op.operation_type === 'INSERT');
-  const coalescedType: OperationType = hasInsert ? 'INSERT' : 'UPDATE';
+  const coalescedType: OperationType = hasArchive
+    ? 'ARCHIVE'
+    : hasDelete
+      ? 'DELETE'
+      : hasInsert
+        ? 'INSERT'
+        : 'UPDATE';
 
   const updated: SyncQueueItem = {
     ...earliest,

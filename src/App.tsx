@@ -5,6 +5,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import type { UserRole } from '../shared/schemas.ts';
 import { Layout } from './components/Layout.tsx';
 import { AuthProvider, useAuth } from './contexts/AuthContext.tsx';
+import { SyncProvider } from './contexts/SyncContext.tsx';
 import { ThemeProvider } from './contexts/ThemeContext.tsx';
 import { AttendancePage } from './pages/AttendancePage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
@@ -84,7 +85,8 @@ export default function App() {
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
         <AuthProvider>
-          <BrowserRouter>
+          <SyncProvider>
+            <BrowserRouter>
             <Routes>
               <Route path="/login" element={<LoginPage />} />
               <Route
@@ -188,6 +190,7 @@ export default function App() {
                <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </BrowserRouter>
+          </SyncProvider>
         </AuthProvider>
       </ThemeProvider>
     </QueryClientProvider>

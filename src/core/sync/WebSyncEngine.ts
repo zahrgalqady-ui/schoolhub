@@ -1,7 +1,13 @@
 import type { Table } from 'dexie';
 import {
   CLIENT_SCHEMA_VERSION,
+  CursorExpiredError,
+  isSyncEventEnvelope,
+  isValidPublishSeq,
   NetworkError,
+  parsePublishSeqBigInt,
+  SUPPORTED_ENVELOPE_VERSION,
+  SUPPORTED_EVENT_SCHEMA_VERSION,
   SyncProtocolError,
   UnsupportedEntityError,
   type OutboundPushResult,
@@ -41,6 +47,7 @@ export interface OutboundSyncSummary {
   failed: number;
   pausedForAuth: boolean;
   pausedOffline: boolean;
+  schemaNotMigrated?: boolean;
 }
 
 export interface InboundSyncSummary {
@@ -446,6 +453,17 @@ export class WebSyncEngine {
         continue;
       }
 
+      // E5-B safety rule: client must NEVER push locally-generated RESTORE operations.
+      if (item.operation_type === 'RESTORE') {
+        await syncOutboxManager.markFailed(item.operation_id, 'LOCAL_RESTORE_FORBIDDEN', {
+          fatal: true,
+          userId,
+        });
+        await this.markEntityStatus(userId, item.entity_type, item.entity_id, 'failed');
+        summary.failed += 1;
+        continue;
+      }
+
       // CAS `pending` -> `processing` with `processing_started_at`
       const claimed = await syncOutboxManager.markProcessing(item.operation_id, userId);
       if (!claimed) {
@@ -546,6 +564,17 @@ export class WebSyncEngine {
         continue;
       }
 
+      // 503 SYNC_SCHEMA_NOT_MIGRATED: preserve item as pending without data loss or fake success.
+      if (pushResult.httpStatus === 503 && pushResult.code === 'SYNC_SCHEMA_NOT_MIGRATED') {
+        await syncOutboxManager.resetToPending(
+          item.operation_id,
+          pushResult.errorMessage ?? 'Sync schema migration has not been applied yet',
+          userId,
+        );
+        summary.schemaNotMigrated = true;
+        break;
+      }
+
       // retryable_error (5xx / 429) — respect server-supplied retry_after_ms (R2)
       const outcome = await syncOutboxManager.markFailed(
         item.operation_id,
@@ -630,7 +659,16 @@ export class WebSyncEngine {
       }
 
       const previousCursor = cursor;
-      const page = await this.transport.pullChanges(userId, entityType, cursor, this.pageSize);
+      let page;
+      try {
+        page = await this.transport.pullChanges(userId, entityType, cursor, this.pageSize);
+      } catch (err) {
+        if (err instanceof CursorExpiredError) {
+          await db.sync_cursors.delete(cursorKey);
+          throw err;
+        }
+        throw err;
+      }
       summary.pagesFetched += 1;
 
       if (this.syncEpoch !== startEpoch || this.activeUserId !== userId) {
@@ -647,12 +685,121 @@ export class WebSyncEngine {
       }
 
       const syncTimestamp = page.serverTime ?? new Date().toISOString();
+      const hasEnvelopeItems = page.items.some((it) => isSyncEventEnvelope(it));
+      const orderedItems = hasEnvelopeItems
+        ? [...page.items].sort((a, b) => {
+            const seqA = isSyncEventEnvelope(a) ? parsePublishSeqBigInt(a.publish_seq) ?? 0n : 0n;
+            const seqB = isSyncEventEnvelope(b) ? parsePublishSeqBigInt(b.publish_seq) ?? 0n : 0n;
+            if (seqA < seqB) return -1;
+            if (seqA > seqB) return 1;
+            return 0;
+          })
+        : page.items;
+
+      const seenEventsKey = `seen_event_ids::${userId}::${entityType}`;
+      let envelopeHaltedByError: SyncProtocolError | null = null;
+      let lastSafeSeqCursor: string | null = null;
 
       await db.transaction(
         'rw',
-        [table, db.sync_queue, db.sync_cursors, db.sync_conflicts],
+        [table, db.sync_queue, db.sync_cursors, db.sync_conflicts, db.sync_meta],
         async () => {
-          for (const remoteRecord of page.items) {
+          const seenMetaRow = hasEnvelopeItems ? await db.sync_meta.get(seenEventsKey) : undefined;
+          const seenEventIdsList: string[] =
+            hasEnvelopeItems && typeof seenMetaRow?.value === 'string'
+              ? ((parseJsonSafe(seenMetaRow.value) as { ids?: string[] } | null)?.ids ?? [])
+              : [];
+          const seenEventIds = new Set<string>(seenEventIdsList);
+          let currentCursorSeq = parsePublishSeqBigInt(cursor);
+
+          for (const rawItem of orderedItems) {
+            let remoteRecord: Record<string, unknown> & {
+              id: string;
+              updated_at: string;
+              version?: number;
+              deleted_at?: string | null;
+            } = rawItem;
+
+            if (isSyncEventEnvelope(rawItem)) {
+              if (!isValidPublishSeq(rawItem.publish_seq)) {
+                envelopeHaltedByError = new SyncProtocolError(
+                  `Invalid publish_seq "${rawItem.publish_seq}" on event ${rawItem.event_id}`,
+                );
+                break;
+              }
+              const itemSeq = BigInt(rawItem.publish_seq);
+
+              // Envelope version check: NEVER trust an unknown envelope version, even if ignorable.
+              if (rawItem.envelope_version > SUPPORTED_ENVELOPE_VERSION) {
+                envelopeHaltedByError = new SyncProtocolError(
+                  `Unsupported envelope_version ${rawItem.envelope_version} on event ${rawItem.event_id}`,
+                );
+                break;
+              }
+
+              // Deduplicate already-processed or late events by publish_seq and event_id.
+              if (
+                (currentCursorSeq !== null && itemSeq <= currentCursorSeq) ||
+                seenEventIds.has(rawItem.event_id)
+              ) {
+                continue;
+              }
+
+              const knownGroupEvents = new Set([
+                'GROUP_CREATED',
+                'GROUP_UPDATED',
+                'GROUP_ARCHIVED',
+                'GROUP_RESTORED',
+              ]);
+              const isUnknownEvent =
+                rawItem.entity_type === 'group' && !knownGroupEvents.has(rawItem.event_type);
+              const isUnsupportedSchema =
+                rawItem.event_schema_version > SUPPORTED_EVENT_SCHEMA_VERSION;
+
+              if (isUnknownEvent || isUnsupportedSchema) {
+                if (rawItem.ignorable) {
+                  seenEventIds.add(rawItem.event_id);
+                  seenEventIdsList.push(rawItem.event_id);
+                  currentCursorSeq = itemSeq;
+                  lastSafeSeqCursor = `seq:${rawItem.publish_seq}`;
+                  continue;
+                }
+                envelopeHaltedByError = new SyncProtocolError(
+                  `Unsupported non-ignorable event "${rawItem.event_type}" (schema v${rawItem.event_schema_version}) at publish_seq ${rawItem.publish_seq}`,
+                );
+                break;
+              }
+
+              const payload = (rawItem.payload ?? {}) as Record<string, unknown>;
+              const normalizedDeletedAt =
+                rawItem.event_type === 'GROUP_ARCHIVED'
+                  ? typeof payload.deleted_at === 'string'
+                    ? payload.deleted_at
+                    : rawItem.occurred_at
+                  : rawItem.event_type === 'GROUP_RESTORED' || rawItem.event_type === 'GROUP_CREATED'
+                    ? null
+                    : payload.deleted_at !== undefined
+                      ? (payload.deleted_at as string | null)
+                      : rawItem.deleted_at ?? null;
+
+              remoteRecord = {
+                ...payload,
+                id: String(payload.id ?? rawItem.entity_id ?? rawItem.id),
+                version:
+                  typeof payload.version === 'number'
+                    ? payload.version
+                    : Number(rawItem.entity_version),
+                updated_at:
+                  typeof payload.updated_at === 'string' ? payload.updated_at : rawItem.occurred_at,
+                deleted_at: normalizedDeletedAt,
+              };
+
+              seenEventIds.add(rawItem.event_id);
+              seenEventIdsList.push(rawItem.event_id);
+              currentCursorSeq = itemSeq;
+              lastSafeSeqCursor = `seq:${rawItem.publish_seq}`;
+            }
+
             if (seenIds) {
               seenIds.add(remoteRecord.id);
             }
@@ -825,8 +972,24 @@ export class WebSyncEngine {
             summary.applied += 1;
           }
 
-          if (page.nextCursor !== null) {
-            cursor = page.nextCursor;
+          if (hasEnvelopeItems) {
+            const cappedIds = seenEventIdsList.slice(-200);
+            await db.sync_meta.put({
+              key: seenEventsKey,
+              value: JSON.stringify({ ids: cappedIds }),
+            });
+          }
+
+          // Advance cursor ONLY to the last safely processed/skipped publish_seq when halted,
+          // never jumping past an unsupported or invalid event.
+          const nextCursorToPersist = envelopeHaltedByError
+            ? lastSafeSeqCursor
+            : hasEnvelopeItems
+              ? (lastSafeSeqCursor ?? page.nextCursor)
+              : page.nextCursor;
+
+          if (nextCursorToPersist !== null) {
+            cursor = nextCursorToPersist;
             await db.sync_cursors.put({
               key: cursorKey,
               user_id: userId,
@@ -840,6 +1003,10 @@ export class WebSyncEngine {
       );
 
       summary.cursor = cursor;
+
+      if (envelopeHaltedByError) {
+        throw envelopeHaltedByError;
+      }
 
       if (!page.hasMore || page.nextCursor === null) {
         completedAllPages = true;
@@ -913,6 +1080,14 @@ export class WebSyncEngine {
       const table = db[tableName] as unknown as Table<Record<string, unknown>, string>;
       const remotePayload = parseJsonSafe(conflict.remote_payload) ?? {};
       const localPayload = parseJsonSafe(conflict.local_payload) ?? {};
+
+      // E5-B safety rule: never allow "Keep Local" to silently un-archive a server-archived record.
+      if (remotePayload.deleted_at && !localPayload.deleted_at) {
+        throw new Error(
+          'Cannot restore an archived record locally; use the online server-authorized restore action.',
+        );
+      }
+
       const remoteVersion = Number(remotePayload.version ?? conflict.remote_version ?? 1);
       const now = new Date().toISOString();
 

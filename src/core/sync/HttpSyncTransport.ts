@@ -1,4 +1,5 @@
 import {
+  CursorExpiredError,
   NetworkError,
   type InboundPullPage,
   type OutboundPushResult,
@@ -231,15 +232,28 @@ export class HttpSyncTransport implements SyncTransport {
     const rawText = await response.text();
     const body = parseJsonBody(rawText);
 
-    if (!response.ok) {
-      throw new Error(
-        String(body.error ?? body.errorMessage ?? `Inbound sync failed with HTTP ${response.status}`),
+    if (response.status === 410 && body.code === 'CURSOR_EXPIRED') {
+      throw new CursorExpiredError(
+        String(body.error ?? body.errorMessage ?? 'Sync cursor has expired; full resync required'),
       );
+    }
+
+    if (!response.ok) {
+      const err = new Error(
+        String(body.error ?? body.errorMessage ?? `Inbound sync failed with HTTP ${response.status}`),
+      ) as Error & { code?: string; httpStatus?: number };
+      if (typeof body.code === 'string') {
+        err.code = body.code;
+      }
+      err.httpStatus = response.status;
+      throw err;
     }
 
     return {
       items: Array.isArray(body.items) ? (body.items as InboundPullPage['items']) : [],
       nextCursor: typeof body.nextCursor === 'string' ? body.nextCursor : null,
+      pageEndSeq: typeof body.pageEndSeq === 'string' ? body.pageEndSeq : null,
+      minRetainedSeq: typeof body.minRetainedSeq === 'string' ? body.minRetainedSeq : undefined,
       hasMore: Boolean(body.hasMore),
       serverTime: typeof body.serverTime === 'string' ? body.serverTime : undefined,
     };
