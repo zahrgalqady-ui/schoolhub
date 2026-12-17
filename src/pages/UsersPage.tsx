@@ -1,26 +1,54 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, CheckCircle2, Plus, Upload, UserX, X } from 'lucide-react';
-import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  KeyRound,
+  Link2,
+  Pencil,
+  Plus,
+  Upload,
+  UserX,
+  Users,
+  X,
+} from 'lucide-react';
+import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import type { z } from 'zod';
 import {
+  adminResetUserPasswordSchema,
+  adminUpdateUserSchema,
+  DEFAULT_ASSIGNABLE_USER_ROLES,
   bulkImportStudentRowSchema,
   createUserSchema,
   SUPPORTED_LANGS,
   USER_ROLES,
+  type AccountSettingsResponseDto,
+  type AdminUserDto,
+  type AdminUpdateUserInput,
   type AuthUser,
   type BackgroundJobDto,
   type BulkImportStudentRow,
   type CreateUserInput,
+  type DefaultAssignableUserRole,
   type GroupDto,
+  type GroupStudentDto,
   type PaginatedResponse,
+  type ParentChildLinkDto,
+  type SupportedLang,
+  type UserAccountDetailsDto,
   type UserRole,
 } from '../../shared/schemas.ts';
 import { Layout } from '../components/Layout.tsx';
+import {
+  ParentStudentManagementPanel,
+  UserProfileRelationsModal,
+} from '../components/ParentStudentManagementPanel.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { ApiError, apiRequest } from '../lib/api.ts';
+import { fetchAllStudentsDirectory } from '../lib/parentStudent.ts';
+import { fetchAccountSettings } from '../lib/settings.ts';
 
 const PAGE_LIMIT = 10;
 
@@ -81,7 +109,7 @@ const INITIAL_PREVIEW_USERS: AuthUser[] = [
 
 export function UsersPage() {
   const { t } = useTranslation();
-  const { user: currentUser, isPreviewMode } = useAuth();
+  const { user: currentUser, isPreviewMode, updateCurrentUser } = useAuth();
   const queryClient = useQueryClient();
 
   const [roleFilter, setRoleFilter] = useState<UserRole | 'all'>('all');
@@ -94,9 +122,71 @@ export function UsersPage() {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [previewJob, setPreviewJob] = useState<BackgroundJobDto | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const [previewUsers, setPreviewUsers] = useState<AuthUser[]>(INITIAL_PREVIEW_USERS);
+  const [previewUsers, setPreviewUsers] = useState<AdminUserDto[]>(INITIAL_PREVIEW_USERS);
+  const [selectedParentIdForLinks, setSelectedParentIdForLinks] = useState<string>('');
+  const [relationsModalUser, setRelationsModalUser] = useState<AuthUser | null>(null);
+  const [previewLinks, setPreviewLinks] = useState<Record<string, ParentChildLinkDto[]>>({});
+  const [editingUser, setEditingUser] = useState<AdminUserDto | null>(null);
+  const [editFullName, setEditFullName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editPreferredLang, setEditPreferredLang] = useState<SupportedLang>('en');
+  const [editIsActive, setEditIsActive] = useState(true);
+  const [editEmployeeCode, setEditEmployeeCode] = useState('');
+  const [editSpecialization, setEditSpecialization] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editStudentCode, setEditStudentCode] = useState('');
+  const [editDateOfBirth, setEditDateOfBirth] = useState('');
+  const [editGroupId, setEditGroupId] = useState('');
+  const [editFormError, setEditFormError] = useState<string | null>(null);
 
-  const usersQuery = useQuery<PaginatedResponse<AuthUser>>({
+  const [passwordModalUser, setPasswordModalUser] = useState<AdminUserDto | null>(null);
+  const [resetCurrentPassword, setResetCurrentPassword] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [resetPasswordError, setResetPasswordError] = useState<string | null>(null);
+  const [actionToast, setActionToast] = useState<string | null>(null);
+
+  const previewStudents = useMemo<GroupStudentDto[]>(
+    () =>
+      previewUsers
+        .filter((u) => u.role === 'student')
+        .map((u, idx) => ({
+          id: u.id,
+          userId: u.id,
+          groupId: u.studentProfile?.groupId ?? null,
+          groupName: u.studentProfile?.groupName ?? null,
+          studentCode: u.studentProfile?.studentCode ?? `STD-${1001 + idx}`,
+          dateOfBirth: u.studentProfile?.dateOfBirth ?? null,
+          fullName: u.fullName,
+          username: u.username,
+          email: u.email,
+          isActive: u.isActive,
+        })),
+    [previewUsers],
+  );
+
+  const previewParents = useMemo(
+    () => previewUsers.filter((u) => u.role === 'parent'),
+    [previewUsers],
+  );
+
+  const studentsDirectoryQuery = useQuery<GroupStudentDto[]>({
+    queryKey: ['students', 'directory-all'],
+    enabled: !isPreviewMode,
+    staleTime: 15_000,
+    queryFn: fetchAllStudentsDirectory,
+  });
+
+  const studentByUserId = useMemo(() => {
+    const map = new Map<string, GroupStudentDto>();
+    const source = isPreviewMode ? previewStudents : (studentsDirectoryQuery.data ?? []);
+    for (const s of source) {
+      map.set(s.userId, s);
+    }
+    return map;
+  }, [isPreviewMode, previewStudents, studentsDirectoryQuery.data]);
+
+  const usersQuery = useQuery<PaginatedResponse<AdminUserDto>>({
     queryKey: ['users', { role: roleFilter, limit: PAGE_LIMIT, offset }],
     enabled: !isPreviewMode,
     queryFn: () => {
@@ -107,13 +197,13 @@ export function UsersPage() {
       if (roleFilter !== 'all') {
         params.set('role', roleFilter);
       }
-      return apiRequest<PaginatedResponse<AuthUser>>(`/api/users?${params.toString()}`);
+      return apiRequest<PaginatedResponse<AdminUserDto>>(`/api/users?${params.toString()}`);
     },
   });
 
   const groupsQuery = useQuery<PaginatedResponse<GroupDto>>({
     queryKey: ['groups', 'all'],
-    enabled: !isPreviewMode && isBulkModalOpen,
+    enabled: !isPreviewMode && (isBulkModalOpen || editingUser?.role === 'student'),
     queryFn: () => apiRequest<PaginatedResponse<GroupDto>>('/api/groups?limit=100&offset=0'),
   });
 
@@ -136,6 +226,26 @@ export function UsersPage() {
     }
   }, [jobStatusQuery.data?.job.status, queryClient]);
 
+  const accountSettingsQuery = useQuery<AccountSettingsResponseDto>({
+    queryKey: ['account-settings', 'summary'],
+    enabled: !isPreviewMode && currentUser?.role === 'admin',
+    retry: false,
+    staleTime: 30_000,
+    queryFn: () => fetchAccountSettings(1, 0),
+  });
+
+  const activeAccountSettings = isPreviewMode
+    ? null
+    : (accountSettingsQuery.data?.settings ?? null);
+
+  const safeDefaultUserRole: DefaultAssignableUserRole =
+    activeAccountSettings &&
+    (DEFAULT_ASSIGNABLE_USER_ROLES as readonly string[]).includes(
+      activeAccountSettings.defaultUserRole,
+    )
+      ? activeAccountSettings.defaultUserRole
+      : 'teacher';
+
   const form = useForm<CreateUserFormValues, unknown, CreateUserInput>({
     resolver: zodResolver(createUserSchema),
     defaultValues: {
@@ -148,12 +258,22 @@ export function UsersPage() {
     },
   });
 
+  const watchedModalRole = form.watch('role');
+
   const createMutation = useMutation({
     mutationFn: (input: CreateUserInput) =>
       apiRequest<{ user: AuthUser }>('/api/users', { method: 'POST', body: input }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
-      form.reset();
+      void queryClient.invalidateQueries({ queryKey: ['students'] });
+      form.reset({
+        fullName: '',
+        username: '',
+        email: '',
+        password: '',
+        role: safeDefaultUserRole,
+        preferredLang: activeAccountSettings?.defaultPreferredLang ?? 'en',
+      });
       setFormError(null);
       setIsModalOpen(false);
     },
@@ -167,8 +287,235 @@ export function UsersPage() {
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['parent-children'] });
+      void queryClient.invalidateQueries({ queryKey: ['student-parents'] });
     },
   });
+
+  const adminUpdateUserMutation = useMutation({
+    mutationFn: ({ id, payload }: { id: string; payload: AdminUpdateUserInput }) =>
+      apiRequest<{ user: UserAccountDetailsDto }>(`/api/users/${id}`, {
+        method: 'PATCH',
+        body: payload,
+      }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['students'] });
+      void queryClient.invalidateQueries({ queryKey: ['teachers'] });
+      void queryClient.invalidateQueries({ queryKey: ['parent-children'] });
+      void queryClient.invalidateQueries({ queryKey: ['student-parents'] });
+      if (currentUser && res.user.id === currentUser.id) {
+        updateCurrentUser({
+          id: res.user.id,
+          username: res.user.username,
+          email: res.user.email,
+          fullName: res.user.fullName,
+          role: res.user.role,
+          preferredLang: res.user.preferredLang,
+          isActive: res.user.isActive,
+          createdAt: res.user.createdAt,
+        });
+        void queryClient.invalidateQueries({ queryKey: ['auth', 'account'] });
+      }
+      setEditFormError(null);
+      setEditingUser(null);
+      setActionToast(t('users.editModal.savedSuccess'));
+    },
+    onError: (err) => {
+      setEditFormError(err instanceof ApiError ? err.message : t('common.error'));
+    },
+  });
+
+  const adminResetPasswordMutation = useMutation({
+    mutationFn: ({
+      id,
+      payload,
+    }: {
+      id: string;
+      payload: { currentPassword?: string; newPassword: string };
+    }) =>
+      apiRequest<{ ok: true }>(`/api/users/${id}/password`, {
+        method: 'PATCH',
+        body: payload,
+      }),
+    onSuccess: () => {
+      setResetCurrentPassword('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setResetPasswordError(null);
+      setPasswordModalUser(null);
+      setActionToast(t('users.resetPasswordModal.savedSuccess'));
+    },
+    onError: (err) => {
+      setResetPasswordError(err instanceof ApiError ? err.message : t('common.error'));
+    },
+  });
+
+  const openEditModal = (target: AdminUserDto) => {
+    setActionToast(null);
+    setEditFormError(null);
+    setEditingUser(target);
+    setEditFullName(target.fullName);
+    setEditEmail(target.email);
+    setEditPreferredLang(target.preferredLang);
+    setEditIsActive(target.isActive);
+    setEditEmployeeCode(target.teacherProfile?.employeeCode ?? '');
+    setEditSpecialization(target.teacherProfile?.specialization ?? '');
+    setEditPhone(target.teacherProfile?.phone ?? '');
+    setEditStudentCode(target.studentProfile?.studentCode ?? '');
+    setEditDateOfBirth(target.studentProfile?.dateOfBirth ?? '');
+    setEditGroupId(target.studentProfile?.groupId ?? '');
+  };
+
+  const openPasswordModal = (target: AdminUserDto) => {
+    setActionToast(null);
+    setResetPasswordError(null);
+    setResetCurrentPassword('');
+    setResetNewPassword('');
+    setResetConfirmPassword('');
+    setPasswordModalUser(target);
+  };
+
+  const handleEditUserSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingUser) return;
+    setEditFormError(null);
+
+    const payload: AdminUpdateUserInput = {
+      fullName: editFullName,
+      email: editEmail,
+      preferredLang: editPreferredLang,
+      isActive: editingUser.id === currentUser?.id ? undefined : editIsActive,
+    };
+
+    if (editingUser.role === 'teacher' && (editingUser.teacherProfile || isPreviewMode)) {
+      if (editEmployeeCode.trim()) {
+        payload.employeeCode = editEmployeeCode.trim();
+      }
+      payload.specialization = editSpecialization.trim() ? editSpecialization.trim() : null;
+      payload.phone = editPhone.trim() ? editPhone.trim() : null;
+    }
+
+    if (editingUser.role === 'student' && (editingUser.studentProfile || isPreviewMode)) {
+      if (editStudentCode.trim()) {
+        payload.studentCode = editStudentCode.trim();
+      }
+      payload.dateOfBirth = editDateOfBirth.trim() ? editDateOfBirth.trim() : null;
+      payload.groupId = editGroupId ? editGroupId : null;
+    }
+
+    const parsed = adminUpdateUserSchema.safeParse(payload);
+    if (!parsed.success) {
+      setEditFormError(parsed.error.issues[0]?.message ?? t('common.error'));
+      return;
+    }
+
+    if (isPreviewMode) {
+      const normalizedEmail = (parsed.data.email ?? editingUser.email).trim().toLowerCase();
+      const duplicate = previewUsers.some(
+        (u) => u.id !== editingUser.id && u.email.toLowerCase() === normalizedEmail,
+      );
+      if (duplicate) {
+        setEditFormError('Email address is already in use');
+        return;
+      }
+
+      const updatedItem: AdminUserDto = {
+        ...editingUser,
+        fullName: parsed.data.fullName ?? editingUser.fullName,
+        email: normalizedEmail,
+        preferredLang: parsed.data.preferredLang ?? editingUser.preferredLang,
+        isActive: parsed.data.isActive ?? editingUser.isActive,
+        teacherProfile:
+          editingUser.role === 'teacher'
+            ? {
+                teacherId: editingUser.teacherProfile?.teacherId ?? editingUser.id,
+                employeeCode:
+                  parsed.data.employeeCode?.toUpperCase() ??
+                  editingUser.teacherProfile?.employeeCode ??
+                  'TCH-101',
+                specialization:
+                  parsed.data.specialization !== undefined
+                    ? parsed.data.specialization
+                    : (editingUser.teacherProfile?.specialization ?? null),
+                phone:
+                  parsed.data.phone !== undefined
+                    ? parsed.data.phone
+                    : (editingUser.teacherProfile?.phone ?? null),
+              }
+            : null,
+        studentProfile:
+          editingUser.role === 'student'
+            ? {
+                studentId: editingUser.studentProfile?.studentId ?? editingUser.id,
+                studentCode:
+                  parsed.data.studentCode?.toUpperCase() ??
+                  editingUser.studentProfile?.studentCode ??
+                  'STD-101',
+                dateOfBirth:
+                  parsed.data.dateOfBirth !== undefined
+                    ? parsed.data.dateOfBirth
+                    : (editingUser.studentProfile?.dateOfBirth ?? null),
+                groupId:
+                  parsed.data.groupId !== undefined
+                    ? parsed.data.groupId
+                    : (editingUser.studentProfile?.groupId ?? null),
+                groupName: editingUser.studentProfile?.groupName ?? null,
+              }
+            : null,
+      };
+
+      setPreviewUsers((prev) => prev.map((u) => (u.id === updatedItem.id ? updatedItem : u)));
+      if (currentUser && updatedItem.id === currentUser.id) {
+        updateCurrentUser(updatedItem);
+      }
+      setEditingUser(null);
+      setActionToast(t('users.editModal.savedSuccess'));
+      return;
+    }
+
+    await adminUpdateUserMutation.mutateAsync({ id: editingUser.id, payload: parsed.data });
+  };
+
+  const handleResetPasswordSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!passwordModalUser) return;
+    setResetPasswordError(null);
+
+    const isSelf = passwordModalUser.id === currentUser?.id;
+    if (isSelf && !resetCurrentPassword.trim()) {
+      setResetPasswordError(t('users.resetPasswordModal.currentRequired'));
+      return;
+    }
+
+    const parsed = adminResetUserPasswordSchema.safeParse({
+      currentPassword: isSelf ? resetCurrentPassword : undefined,
+      newPassword: resetNewPassword,
+    });
+    if (!parsed.success) {
+      setResetPasswordError(parsed.error.issues[0]?.message ?? t('common.error'));
+      return;
+    }
+
+    if (resetNewPassword !== resetConfirmPassword) {
+      setResetPasswordError(t('account.passwordMismatch'));
+      return;
+    }
+
+    if (isPreviewMode) {
+      setResetCurrentPassword('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setPasswordModalUser(null);
+      setActionToast(t('users.resetPasswordModal.savedSuccess'));
+      return;
+    }
+
+    await adminResetPasswordMutation.mutateAsync({
+      id: passwordModalUser.id,
+      payload: parsed.data,
+    });
+  };
 
   const handleRoleChange = (nextRole: UserRole | 'all') => {
     setRoleFilter(nextRole);
@@ -178,10 +525,17 @@ export function UsersPage() {
   const onSubmit = form.handleSubmit(async (values) => {
     setFormError(null);
     if (isPreviewMode) {
+      const candidateUsername = values.username?.trim()
+        ? values.username.trim().toLowerCase()
+        : values.fullName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 32) || values.role;
+      const candidateEmail = values.email?.trim()
+        ? values.email.trim().toLowerCase()
+        : `${candidateUsername}@schoolhub.local`;
+
       const duplicate = previewUsers.some(
         (u) =>
-          u.username.toLowerCase() === values.username.toLowerCase() ||
-          u.email.toLowerCase() === values.email.toLowerCase(),
+          u.username.toLowerCase() === candidateUsername ||
+          u.email.toLowerCase() === candidateEmail,
       );
       if (duplicate) {
         setFormError('Username or email already exists');
@@ -189,8 +543,8 @@ export function UsersPage() {
       }
       const nextUser: AuthUser = {
         id: crypto.randomUUID(),
-        username: values.username.toLowerCase(),
-        email: values.email.toLowerCase(),
+        username: candidateUsername,
+        email: candidateEmail,
         fullName: values.fullName,
         role: values.role,
         preferredLang: values.preferredLang,
@@ -321,6 +675,60 @@ export function UsersPage() {
     }
   };
 
+  const handlePreviewLinkStudents = (parentUserId: string, studentIds: string[]) => {
+    const existing = previewLinks[parentUserId] ?? [];
+    const existingIds = new Set(existing.map((c) => c.studentId));
+    let addedCount = 0;
+    let alreadyLinkedCount = 0;
+    const additions: ParentChildLinkDto[] = [];
+
+    for (const studentId of studentIds) {
+      if (existingIds.has(studentId)) {
+        alreadyLinkedCount += 1;
+        continue;
+      }
+      const student = previewStudents.find((s) => s.id === studentId);
+      if (!student) continue;
+      addedCount += 1;
+      additions.push({
+        linkId: crypto.randomUUID(),
+        studentId: student.id,
+        userId: student.userId,
+        studentCode: student.studentCode,
+        fullName: student.fullName,
+        username: student.username,
+        email: student.email,
+        groupId: student.groupId,
+        groupName: student.groupName,
+        relationship: 'parent',
+        isActive: student.isActive,
+        linkedAt: new Date().toISOString(),
+      });
+    }
+
+    setPreviewLinks((prev) => ({
+      ...prev,
+      [parentUserId]: [...existing, ...additions],
+    }));
+
+    return { addedCount, alreadyLinkedCount };
+  };
+
+  const handlePreviewUnlinkStudent = (parentUserId: string, studentId: string) => {
+    setPreviewLinks((prev) => ({
+      ...prev,
+      [parentUserId]: (prev[parentUserId] ?? []).filter((c) => c.studentId !== studentId),
+    }));
+  };
+
+  const handleFocusParentInPanel = (parentUserId: string) => {
+    setSelectedParentIdForLinks(parentUserId);
+    const el = document.getElementById('parent-student-management');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
   const activeJob = isPreviewMode ? previewJob : (jobStatusQuery.data?.job ?? null);
 
   const filteredPreview =
@@ -355,6 +763,14 @@ export function UsersPage() {
               type="button"
               onClick={() => {
                 setFormError(null);
+                form.reset({
+                  fullName: '',
+                  username: '',
+                  email: '',
+                  password: '',
+                  role: safeDefaultUserRole,
+                  preferredLang: activeAccountSettings?.defaultPreferredLang ?? 'en',
+                });
                 setIsModalOpen(true);
               }}
               className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 px-4 py-2 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 min-h-[40px] focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
@@ -364,6 +780,36 @@ export function UsersPage() {
             </button>
           </div>
         </div>
+
+        {actionToast && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-200"
+          >
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{actionToast}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionToast(null)}
+              className="rounded p-1 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+              aria-label={t('common.cancel')}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {activeAccountSettings && !activeAccountSettings.accountCreationEnabled && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 px-4 py-3 text-sm text-amber-900 dark:text-amber-200"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{t('settings.usersBannerDisabled')}</span>
+          </div>
+        )}
 
         {/* Segmented Role Filter */}
         <div
@@ -447,7 +893,19 @@ export function UsersPage() {
                       className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
                     >
                       <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                        {row.fullName}
+                        <div>{row.fullName}</div>
+                        {row.teacherProfile && (
+                          <div className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                            {row.teacherProfile.employeeCode}
+                            {row.teacherProfile.phone ? ` · ${row.teacherProfile.phone}` : ''}
+                          </div>
+                        )}
+                        {row.studentProfile && (
+                          <div className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                            {row.studentProfile.studentCode}
+                            {row.studentProfile.groupName ? ` · ${row.studentProfile.groupName}` : ''}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         {row.username}
@@ -472,16 +930,57 @@ export function UsersPage() {
                         )}
                       </td>
                       <td className="px-4 py-3 text-end whitespace-nowrap">
-                        {row.id !== currentUser?.id && (
+                        <div className="inline-flex items-center justify-end gap-1.5">
                           <button
                             type="button"
-                            disabled={!isPreviewMode && toggleStatusMutation.isPending}
-                            onClick={() => handleToggleStatus(row.id, !row.isActive)}
-                            className="rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                            onClick={() => openEditModal(row)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                           >
-                            {row.isActive ? t('users.deactivate') : t('users.activate')}
+                            <Pencil className="h-3 w-3" aria-hidden="true" />
+                            <span>{t('common.edit')}</span>
                           </button>
-                        )}
+                          <button
+                            type="button"
+                            onClick={() => openPasswordModal(row)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <KeyRound className="h-3 w-3" aria-hidden="true" />
+                            <span>
+                              {row.id === currentUser?.id
+                                ? t('users.changeOwnPassword')
+                                : t('users.resetPassword')}
+                            </span>
+                          </button>
+                          {(row.role === 'parent' || row.role === 'student') && (
+                            <button
+                              type="button"
+                              onClick={() => setRelationsModalUser(row)}
+                              className="inline-flex items-center gap-1 rounded-md border border-blue-200 dark:border-blue-900/60 px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 cursor-pointer"
+                            >
+                              {row.role === 'parent' ? (
+                                <>
+                                  <Users className="h-3 w-3" aria-hidden="true" />
+                                  <span>{t('parentLinks.manageChildrenAction')}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Link2 className="h-3 w-3" aria-hidden="true" />
+                                  <span>{t('parentLinks.viewParentsAction')}</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {row.id !== currentUser?.id && (
+                            <button
+                              type="button"
+                              disabled={!isPreviewMode && toggleStatusMutation.isPending}
+                              onClick={() => handleToggleStatus(row.id, !row.isActive)}
+                              className="rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                            >
+                              {row.isActive ? t('users.deactivate') : t('users.activate')}
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -515,6 +1014,18 @@ export function UsersPage() {
             </div>
           </div>
         </div>
+
+        {/* Parent-Student Relationship Management */}
+        <ParentStudentManagementPanel
+          isPreviewMode={isPreviewMode}
+          selectedParentId={selectedParentIdForLinks}
+          onSelectParentId={setSelectedParentIdForLinks}
+          previewParents={previewParents}
+          previewStudents={previewStudents}
+          previewLinks={previewLinks}
+          onPreviewLinkStudents={handlePreviewLinkStudents}
+          onPreviewUnlinkStudent={handlePreviewUnlinkStudent}
+        />
       </div>
 
       {/* Create User Modal */}
@@ -542,6 +1053,21 @@ export function UsersPage() {
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
+
+            {activeAccountSettings &&
+              (!activeAccountSettings.accountCreationEnabled ||
+                !activeAccountSettings.roleCreationEnabled[watchedModalRole ?? 'teacher']) && (
+                <div
+                  role="status"
+                  className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200"
+                >
+                  {!activeAccountSettings.accountCreationEnabled
+                    ? t('settings.usersBannerDisabled')
+                    : t('settings.usersBannerRoleDisabled', {
+                        role: t(`roles.${watchedModalRole ?? 'teacher'}`),
+                      })}
+                </div>
+              )}
 
             {formError && (
               <div
@@ -752,6 +1278,44 @@ export function UsersPage() {
                 </select>
               </div>
 
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-4 space-y-2">
+                <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  تحميل قوالب إكسل المعتمدة (Download Excel Templates)
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href="/api/excel/templates/complete"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-3 py-1.5 text-xs font-medium text-blue-800 dark:text-blue-200 hover:bg-blue-100 transition-colors"
+                  >
+                    <span>القالب الشامل (Complete Template)</span>
+                  </a>
+                  <a
+                    href="/api/excel/templates/admin"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 transition-colors"
+                  >
+                    <span>قالب المديرين (Admin)</span>
+                  </a>
+                  <a
+                    href="/api/excel/templates/teachers"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 transition-colors"
+                  >
+                    <span>قالب المعلمين (Teacher)</span>
+                  </a>
+                  <a
+                    href="/api/excel/templates/parents"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 transition-colors"
+                  >
+                    <span>قالب أولياء الأمور (Parent)</span>
+                  </a>
+                  <a
+                    href="/api/excel/templates/students"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 transition-colors"
+                  >
+                    <span>قالب الطلاب (Student)</span>
+                  </a>
+                </div>
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
                   <Upload className="h-3.5 w-3.5" aria-hidden="true" />
@@ -856,6 +1420,401 @@ export function UsersPage() {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+      <UserProfileRelationsModal
+        targetUser={relationsModalUser}
+        studentRecord={
+          relationsModalUser?.role === 'student'
+            ? (studentByUserId.get(relationsModalUser.id) ?? null)
+            : null
+        }
+        isPreviewMode={isPreviewMode}
+        previewLinks={previewLinks}
+        previewUsers={previewUsers}
+        onClose={() => setRelationsModalUser(null)}
+        onManageParentLinks={handleFocusParentInPanel}
+      />
+
+      {/* Admin Edit User Modal */}
+      {editingUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-user-title"
+        >
+          <div className="my-8 w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <h2
+                  id="edit-user-title"
+                  className="text-lg font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  {t('users.editModal.title')}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-mono">{editingUser.username}</span> ·{' '}
+                  {t(`roles.${editingUser.role}`)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingUser(null)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label={t('users.cancel')}
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {editFormError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-3 text-xs text-red-800 dark:text-red-200"
+              >
+                {editFormError}
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleEditUserSubmit(e)} className="space-y-3.5" noValidate>
+              <div>
+                <label
+                  htmlFor="edit-user-fullname"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  {t('auth.fullNameLabel')}
+                </label>
+                <input
+                  id="edit-user-fullname"
+                  type="text"
+                  value={editFullName}
+                  onChange={(e) => setEditFullName(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="edit-user-email"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    {t('auth.emailLabel')}
+                  </label>
+                  <input
+                    id="edit-user-email"
+                    type="email"
+                    value={editEmail}
+                    onChange={(e) => setEditEmail(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="edit-user-lang"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    {t('users.langLabel')}
+                  </label>
+                  <select
+                    id="edit-user-lang"
+                    value={editPreferredLang}
+                    onChange={(e) => setEditPreferredLang(e.target.value as SupportedLang)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                  >
+                    {SUPPORTED_LANGS.map((lang) => (
+                      <option key={lang} value={lang}>
+                        {t(`lang.${lang}`)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {editingUser.role === 'teacher' && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-3">
+                  <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    {t('users.editModal.teacherProfileHeading')}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="edit-teacher-code"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        {t('teachers.employeeCodeLabel')}
+                      </label>
+                      <input
+                        id="edit-teacher-code"
+                        type="text"
+                        value={editEmployeeCode}
+                        onChange={(e) => setEditEmployeeCode(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="edit-teacher-phone"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        {t('teachers.phoneLabel')}
+                      </label>
+                      <input
+                        id="edit-teacher-phone"
+                        type="text"
+                        value={editPhone}
+                        onChange={(e) => setEditPhone(e.target.value)}
+                        placeholder={t('teachers.phonePlaceholder')}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="edit-teacher-specialization"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      {t('teachers.specializationLabel')}
+                    </label>
+                    <input
+                      id="edit-teacher-specialization"
+                      type="text"
+                      value={editSpecialization}
+                      onChange={(e) => setEditSpecialization(e.target.value)}
+                      placeholder={t('teachers.specializationPlaceholder')}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {editingUser.role === 'student' && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-3">
+                  <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    {t('users.editModal.studentProfileHeading')}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="edit-student-code"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        {t('account.studentCodeLabel')}
+                      </label>
+                      <input
+                        id="edit-student-code"
+                        type="text"
+                        value={editStudentCode}
+                        onChange={(e) => setEditStudentCode(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="edit-student-dob"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        {t('account.dateOfBirthLabel')}
+                      </label>
+                      <input
+                        id="edit-student-dob"
+                        type="date"
+                        value={editDateOfBirth}
+                        onChange={(e) => setEditDateOfBirth(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="edit-student-group"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      {t('parentLinks.groupLabel')}
+                    </label>
+                    <select
+                      id="edit-student-group"
+                      value={editGroupId}
+                      onChange={(e) => setEditGroupId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                    >
+                      <option value="">{t('parentLinks.unassignedGroup')}</option>
+                      {(groupsQuery.data?.items ?? []).map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {editingUser.id !== currentUser?.id && (
+                <label className="flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={editIsActive}
+                    onChange={(e) => setEditIsActive(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                  />
+                  <span>{t('users.editModal.activeCheckboxLabel')}</span>
+                </label>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setEditingUser(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!isPreviewMode && adminUpdateUserMutation.isPending}
+                  className="rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 px-4 py-2 text-sm font-semibold text-white"
+                >
+                  {!isPreviewMode && adminUpdateUserMutation.isPending
+                    ? t('common.saving')
+                    : t('common.save')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Reset / Change User Password Modal */}
+      {passwordModalUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-password-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <h2
+                  id="reset-password-title"
+                  className="text-lg font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  {passwordModalUser.id === currentUser?.id
+                    ? t('account.changePasswordTitle')
+                    : t('users.resetPasswordModal.title')}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {passwordModalUser.fullName} (
+                  <span className="font-mono">{passwordModalUser.username}</span>)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPasswordModalUser(null)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label={t('common.cancel')}
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {passwordModalUser.id !== currentUser?.id && (
+              <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200">
+                {t('users.resetPasswordModal.sessionsNotice')}
+              </div>
+            )}
+
+            {resetPasswordError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-3 text-xs text-red-800 dark:text-red-200"
+              >
+                {resetPasswordError}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => void handleResetPasswordSubmit(e)}
+              className="space-y-3.5"
+              noValidate
+            >
+              {passwordModalUser.id === currentUser?.id && (
+                <div>
+                  <label
+                    htmlFor="admin-self-current-password"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    {t('account.currentPasswordLabel')}
+                  </label>
+                  <input
+                    id="admin-self-current-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={resetCurrentPassword}
+                    onChange={(e) => setResetCurrentPassword(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="admin-reset-new-password"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  {t('account.newPasswordLabel')}
+                </label>
+                <input
+                  id="admin-reset-new-password"
+                  type="password"
+                  autoComplete="new-password"
+                  value={resetNewPassword}
+                  onChange={(e) => setResetNewPassword(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="admin-reset-confirm-password"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  {t('account.confirmPasswordLabel')}
+                </label>
+                <input
+                  id="admin-reset-confirm-password"
+                  type="password"
+                  autoComplete="new-password"
+                  value={resetConfirmPassword}
+                  onChange={(e) => setResetConfirmPassword(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPasswordModalUser(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!isPreviewMode && adminResetPasswordMutation.isPending}
+                  className="rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 px-4 py-2 text-sm font-semibold text-white"
+                >
+                  {!isPreviewMode && adminResetPasswordMutation.isPending
+                    ? t('common.saving')
+                    : passwordModalUser.id === currentUser?.id
+                      ? t('account.savePasswordButton')
+                      : t('users.resetPasswordModal.submitButton')}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

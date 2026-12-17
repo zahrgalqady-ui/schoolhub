@@ -16,6 +16,10 @@ import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { roles, subjects, teachers, teacherSubjects, users } from '../schema.ts';
+import {
+  assertAccountCreationAllowed,
+  loadEffectiveAccountSettings,
+} from '../services/accountSettings.service.ts';
 
 interface LimitedTeacherDto {
   id: string;
@@ -193,12 +197,32 @@ teachersRouter.post(
   '/',
   requirePermission('teachers.create', { legacyRoles: ['admin'] }),
   requireRole('admin'),
+  (req, res, next) => {
+    res.locals.preferredLangProvided =
+      typeof req.body === 'object' &&
+      req.body !== null &&
+      (req.body as { preferredLang?: unknown }).preferredLang !== undefined;
+    next();
+  },
   validateRequest({ body: createTeacherSchema }),
   async (req, res, next) => {
     try {
       const db = getDb();
       await ensureBaseRoles();
       const input = createTeacherSchema.parse(req.body);
+      const settings = await loadEffectiveAccountSettings(db);
+      const creationGate = assertAccountCreationAllowed(settings, 'teacher');
+      if (!creationGate.allowed) {
+        res.status(creationGate.status).json({
+          error: creationGate.error,
+          code: creationGate.code,
+        });
+        return;
+      }
+
+      const effectiveLang = res.locals.preferredLangProvided
+        ? input.preferredLang
+        : settings.defaultPreferredLang;
       const uniqueSubjectIds = Array.from(new Set(input.subjectIds));
 
       const [teacherRole] = await db
@@ -234,7 +258,7 @@ teachersRouter.post(
             email: input.email.toLowerCase(),
             fullName: input.fullName,
             passwordHash,
-            preferredLang: input.preferredLang,
+            preferredLang: effectiveLang,
             isActive: true,
           })
           .returning({

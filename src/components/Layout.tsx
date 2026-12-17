@@ -15,7 +15,9 @@ import {
   Menu,
   MessageSquare,
   Moon,
+  Settings,
   Sun,
+  UserCog,
   Users,
   UsersRound,
   X,
@@ -234,6 +236,18 @@ export function Layout({ pageTitle, children }: LayoutProps) {
           label: t('nav.users'),
           icon: Users,
           visible: user?.role === 'admin',
+        },
+        {
+          to: '/settings',
+          label: t('nav.settings'),
+          icon: Settings,
+          visible: user?.role === 'admin',
+        },
+        {
+          to: '/account',
+          label: t('nav.account'),
+          icon: UserCog,
+          visible: true,
         },
         {
           to: '/catalog',

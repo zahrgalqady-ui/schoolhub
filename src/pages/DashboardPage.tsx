@@ -19,10 +19,13 @@ import {
   USER_ROLES,
   type DashboardSummaryDto,
   type DbHealthResponse,
+  type ParentChildrenResponseDto,
+  type StudentParentsResponseDto,
 } from '../../shared/schemas.ts';
 import { Layout } from '../components/Layout.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { apiRequest } from '../lib/api.ts';
+import { fetchParentChildren, fetchStudentParents } from '../lib/parentStudent.ts';
 
 function buildPreviewDashboard(role: DashboardSummaryDto['role']): DashboardSummaryDto {
   return {
@@ -114,6 +117,20 @@ export function DashboardPage() {
     enabled: !isPreviewMode && Boolean(user),
     staleTime: 15_000,
     queryFn: () => apiRequest<DashboardSummaryDto>('/api/dashboard'),
+  });
+
+  const parentChildrenQuery = useQuery<ParentChildrenResponseDto>({
+    queryKey: ['parent-children', user?.id],
+    enabled: !isPreviewMode && Boolean(user?.id) && user?.role === 'parent',
+    staleTime: 15_000,
+    queryFn: () => fetchParentChildren(user!.id),
+  });
+
+  const studentParentsQuery = useQuery<StudentParentsResponseDto>({
+    queryKey: ['student-parents', user?.id],
+    enabled: !isPreviewMode && Boolean(user?.id) && user?.role === 'student',
+    staleTime: 15_000,
+    queryFn: () => fetchStudentParents(user!.id),
   });
 
   const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
@@ -488,6 +505,86 @@ export function DashboardPage() {
                 {t(`dashboard.scopes.${user.role}`)}
               </p>
             </div>
+
+            {user.role === 'parent' && (
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  {t('parentLinks.linkedChildrenTitle')}
+                </p>
+                {isPreviewMode ? (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 px-3.5 py-2.5 text-xs">
+                    <p className="font-medium text-slate-900 dark:text-slate-100">Nour Al-Ali</p>
+                    <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+                      STD-1001 · Grade 10 - Section A
+                    </p>
+                  </div>
+                ) : parentChildrenQuery.isLoading ? (
+                  <div className="h-10 rounded-lg bg-slate-100 dark:bg-slate-800 animate-pulse" />
+                ) : (parentChildrenQuery.data?.items ?? []).length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {t('parentLinks.noLinkedChildren')}
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {(parentChildrenQuery.data?.items ?? []).map((child) => (
+                      <li
+                        key={child.studentId}
+                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 px-3.5 py-2.5 text-xs"
+                      >
+                        <p className="font-medium text-slate-900 dark:text-slate-100">
+                          {child.fullName}
+                        </p>
+                        <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+                          <span className="font-mono">{child.studentCode}</span>
+                          <span aria-hidden="true" className="mx-1.5">
+                            ·
+                          </span>
+                          <span>{child.groupName ?? t('parentLinks.unassignedGroup')}</span>
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {user.role === 'student' && (
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  {t('parentLinks.linkedParentsTitle')}
+                </p>
+                {isPreviewMode ? (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 px-3.5 py-2.5 text-xs">
+                    <p className="font-medium text-slate-900 dark:text-slate-100">Salma Al-Rashed</p>
+                    <p className="text-slate-500 dark:text-slate-400 font-mono mt-0.5">
+                      @p.salma · salma@schoolhub.local
+                    </p>
+                  </div>
+                ) : studentParentsQuery.isLoading ? (
+                  <div className="h-10 rounded-lg bg-slate-100 dark:bg-slate-800 animate-pulse" />
+                ) : (studentParentsQuery.data?.items ?? []).length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {t('parentLinks.noLinkedParents')}
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {(studentParentsQuery.data?.items ?? []).map((parent) => (
+                      <li
+                        key={parent.parentUserId}
+                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 px-3.5 py-2.5 text-xs"
+                      >
+                        <p className="font-medium text-slate-900 dark:text-slate-100">
+                          {parent.fullName}
+                        </p>
+                        <p className="text-slate-500 dark:text-slate-400 font-mono mt-0.5">
+                          @{parent.username} · {parent.email}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </section>
 
           <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">

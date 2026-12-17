@@ -41,6 +41,12 @@ const SetupPage = lazy(() =>
 const UsersPage = lazy(() =>
   import('./pages/UsersPage.tsx').then((m) => ({ default: m.UsersPage })),
 );
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage.tsx').then((m) => ({ default: m.SettingsPage })),
+);
+const AccountPage = lazy(() =>
+  import('./pages/AccountPage.tsx').then((m) => ({ default: m.AccountPage })),
+);
 const SchoolHubCatalog = lazy(() => import('./pages/CatalogPage.tsx'));
 
 const queryClient = new QueryClient({
@@ -209,6 +215,24 @@ export default function App() {
                         <RequireRole allowed={['admin']}>
                           <UsersPage />
                         </RequireRole>
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/settings"
+                    element={
+                      <RequireAuth>
+                        <RequireRole allowed={['admin']}>
+                          <SettingsPage />
+                        </RequireRole>
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/account"
+                    element={
+                      <RequireAuth>
+                        <AccountPage />
                       </RequireAuth>
                     }
                   />

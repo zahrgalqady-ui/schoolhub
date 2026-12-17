@@ -80,10 +80,13 @@ export const createUserSchema = z.object({
     .trim()
     .min(3, 'Username must be at least 3 characters')
     .max(64)
-    .regex(/^[a-zA-Z0-9_.-]+$/, 'Invalid username format'),
-  email: z.string().trim().email('Valid email is required').max(255),
-  fullName: z.string().trim().min(2, 'Full name is required').max(150),
+    .regex(/^[a-zA-Z0-9_.-]+$/, 'Invalid username format')
+    .optional()
+    .or(z.literal('')),
+  email: z.string().trim().email('Valid email is required').max(255).optional().or(z.literal('')),
+  fullName: z.string().trim().min(2, 'Full three-part name is required').max(150),
   password: z.string().min(8, 'Password must be at least 8 characters').max(128),
+  phone: z.string().trim().min(3, 'Phone number is required').max(40),
   role: userRoleSchema,
   preferredLang: supportedLangSchema.default('en'),
 });
@@ -870,5 +873,216 @@ export interface DashboardSummaryDto {
   recentJobs: BackgroundJobDto[];
 }
 
+// --- Parent-Student Relationship Schemas & DTOs ---
+
+export const linkParentStudentsSchema = z.object({
+  studentIds: z
+    .array(uuidSchema)
+    .min(1, 'Select at least one student')
+    .max(100, 'Cannot link more than 100 students at once'),
+});
+export type LinkParentStudentsInput = z.infer<typeof linkParentStudentsSchema>;
+
+export interface ParentChildLinkDto {
+  linkId: string;
+  studentId: string;
+  userId: string;
+  studentCode: string;
+  fullName: string;
+  username: string;
+  email: string;
+  groupId: string | null;
+  groupName: string | null;
+  relationship: string;
+  isActive: boolean;
+  linkedAt: string;
+}
+
+export interface ParentChildrenResponseDto {
+  parent: {
+    id: string;
+    fullName: string;
+    username: string;
+    email: string;
+    isActive: boolean;
+  };
+  items: ParentChildLinkDto[];
+}
+
+export interface LinkParentStudentsResponseDto {
+  ok: true;
+  parentUserId: string;
+  addedCount: number;
+  alreadyLinkedCount: number;
+  items: ParentChildLinkDto[];
+}
+
+export interface StudentParentLinkDto {
+  linkId: string;
+  parentUserId: string;
+  fullName: string;
+  username: string;
+  email: string;
+  relationship: string;
+  isActive: boolean;
+  linkedAt: string;
+}
+
+export interface StudentParentsResponseDto {
+  student: {
+    id: string;
+    userId: string;
+    studentCode: string;
+    fullName: string;
+    groupId: string | null;
+    groupName: string | null;
+  };
+  items: StudentParentLinkDto[];
+}
+
+// --- Admin Account & User Settings Schemas & DTOs ---
+
+export const NEW_ACCOUNT_STATUSES = ['active'] as const;
+export type NewAccountStatus = (typeof NEW_ACCOUNT_STATUSES)[number];
+
+export const EXCEL_FILE_FORMATS = ['.xlsx', '.xls'] as const;
+export type ExcelFileFormat = (typeof EXCEL_FILE_FORMATS)[number];
+
+export const EXCEL_DUPLICATE_POLICIES = ['skip', 'reject'] as const;
+export type ExcelDuplicatePolicy = (typeof EXCEL_DUPLICATE_POLICIES)[number];
+
+export const EXCEL_INVALID_ROW_POLICIES = ['block_all', 'import_valid'] as const;
+export type ExcelInvalidRowPolicy = (typeof EXCEL_INVALID_ROW_POLICIES)[number];
+
+export const DEFAULT_ASSIGNABLE_USER_ROLES = ['teacher', 'student', 'parent'] as const;
+export type DefaultAssignableUserRole = (typeof DEFAULT_ASSIGNABLE_USER_ROLES)[number];
+export const defaultAssignableUserRoleSchema = z.enum(DEFAULT_ASSIGNABLE_USER_ROLES);
+
+export const roleCreationEnabledSchema = z.object({
+  admin: z.boolean(),
+  teacher: z.boolean(),
+  student: z.boolean(),
+  parent: z.boolean(),
+});
+
+export const updateAccountSettingsSchema = z.object({
+  accountCreationEnabled: z.boolean(),
+  roleCreationEnabled: roleCreationEnabledSchema,
+  defaultNewAccountStatus: z.enum(NEW_ACCOUNT_STATUSES),
+  defaultPreferredLang: supportedLangSchema,
+  defaultUserRole: defaultAssignableUserRoleSchema,
+  excelImportEnabled: z.boolean(),
+  allowedExcelFormats: z
+    .array(z.enum(EXCEL_FILE_FORMATS))
+    .min(1, 'Select at least one Excel format')
+    .max(2)
+    .refine((formats) => new Set(formats).size === formats.length, {
+      message: 'Duplicate Excel formats are not allowed',
+    }),
+  excelDuplicatePolicy: z.enum(EXCEL_DUPLICATE_POLICIES),
+  excelInvalidRowPolicy: z.enum(EXCEL_INVALID_ROW_POLICIES),
+});
+export type UpdateAccountSettingsInput = z.infer<typeof updateAccountSettingsSchema>;
+
+export interface AccountSettingsDto extends UpdateAccountSettingsInput {
+  updatedAt: string;
+  updatedBy: {
+    id: string;
+    fullName: string;
+    username: string;
+  } | null;
+}
+
+export interface AccountSettingsAuditLogDto {
+  id: string;
+  action: 'SETTINGS_INITIALIZED' | 'SETTINGS_UPDATED';
+  actor: {
+    id: string;
+    fullName: string;
+    username: string;
+  } | null;
+  changedKeys: string[];
+  previousValues: Record<string, unknown>;
+  newValues: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AccountSettingsResponseDto {
+  settings: AccountSettingsDto;
+  auditLogs: {
+    items: AccountSettingsAuditLogDto[];
+    total: number;
+    limit: number;
+    offset: number;
+  };
+}
+
+// --- Personal Account Settings & Admin User Management Schemas & DTOs ---
+
+export const changeOwnEmailSchema = z.object({
+  email: z.string().trim().email('Valid email address is required').max(255),
+});
+export type ChangeOwnEmailInput = z.infer<typeof changeOwnEmailSchema>;
+
+export const changeOwnPasswordSchema = z.object({
+  currentPassword: z
+    .string()
+    .min(1, 'Current password is required')
+    .max(128, 'Password is too long'),
+  newPassword: z
+    .string()
+    .min(8, 'New password must be at least 8 characters')
+    .max(128, 'New password is too long'),
+});
+export type ChangeOwnPasswordInput = z.infer<typeof changeOwnPasswordSchema>;
+
+export const adminUpdateUserSchema = z.object({
+  fullName: z.string().trim().min(2, 'Full name is required').max(150).optional(),
+  email: z.string().trim().email('Valid email address is required').max(255).optional(),
+  preferredLang: supportedLangSchema.optional(),
+  isActive: z.boolean().optional(),
+  employeeCode: z.string().trim().min(2, 'Employee code is required').max(64).optional(),
+  specialization: z.string().trim().max(150).nullable().optional(),
+  phone: z.string().trim().max(40).nullable().optional(),
+  studentCode: z.string().trim().min(2, 'Student code is required').max(64).optional(),
+  dateOfBirth: isoCalendarDateSchema.nullable().optional(),
+  groupId: uuidSchema.nullable().optional(),
+});
+export type AdminUpdateUserInput = z.infer<typeof adminUpdateUserSchema>;
+
+export const adminResetUserPasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(128).optional(),
+  newPassword: z
+    .string()
+    .min(8, 'New password must be at least 8 characters')
+    .max(128, 'New password is too long'),
+});
+export type AdminResetUserPasswordInput = z.infer<typeof adminResetUserPasswordSchema>;
+
+export interface TeacherAccountProfileDto {
+  teacherId: string;
+  employeeCode: string;
+  specialization: string | null;
+  phone: string | null;
+}
+
+export interface StudentAccountProfileDto {
+  studentId: string;
+  studentCode: string;
+  dateOfBirth: string | null;
+  groupId: string | null;
+  groupName: string | null;
+}
+
+export interface UserAccountDetailsDto extends AuthUser {
+  teacherProfile: TeacherAccountProfileDto | null;
+  studentProfile: StudentAccountProfileDto | null;
+  emailVerificationSupported: boolean;
+}
+
+export interface AdminUserDto extends AuthUser {
+  teacherProfile?: TeacherAccountProfileDto | null;
+  studentProfile?: StudentAccountProfileDto | null;
+}
 
 

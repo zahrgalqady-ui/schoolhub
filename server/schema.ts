@@ -591,3 +591,55 @@ export const permissionAuditLogs = schoolhubSchema.table(
     index('permission_audit_logs_created_at_idx').on(table.createdAt),
   ],
 );
+
+export const accountSettings = schoolhubSchema.table(
+  'account_settings',
+  {
+    singletonKey: varchar('singleton_key', { length: 32 }).default('default').primaryKey(),
+    accountCreationEnabled: boolean('account_creation_enabled').default(true).notNull(),
+    allowAdminCreation: boolean('allow_admin_creation').default(true).notNull(),
+    allowTeacherCreation: boolean('allow_teacher_creation').default(true).notNull(),
+    allowStudentCreation: boolean('allow_student_creation').default(true).notNull(),
+    allowParentCreation: boolean('allow_parent_creation').default(true).notNull(),
+    defaultNewAccountStatus: varchar('default_new_account_status', { length: 16 })
+      .default('active')
+      .notNull(),
+    defaultPreferredLang: varchar('default_preferred_lang', { length: 5 }).default('en').notNull(),
+    defaultUserRole: varchar('default_user_role', { length: 32 }).default('teacher').notNull(),
+    excelImportEnabled: boolean('excel_import_enabled').default(true).notNull(),
+    allowedExcelFormats: jsonb('allowed_excel_formats')
+      .$type<string[]>()
+      .default(['.xlsx', '.xls'])
+      .notNull(),
+    excelDuplicatePolicy: varchar('excel_duplicate_policy', { length: 16 })
+      .default('skip')
+      .notNull(),
+    excelInvalidRowPolicy: varchar('excel_invalid_row_policy', { length: 24 })
+      .default('import_valid')
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (table) => [index('account_settings_updated_by_idx').on(table.updatedBy)],
+);
+
+export const accountSettingsAuditLogs = schoolhubSchema.table(
+  'account_settings_audit_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    action: varchar('action', { length: 32 }).default('SETTINGS_UPDATED').notNull(),
+    changedKeys: jsonb('changed_keys').$type<string[]>().default([]).notNull(),
+    previousValues: jsonb('previous_values')
+      .$type<Record<string, unknown>>()
+      .default({})
+      .notNull(),
+    newValues: jsonb('new_values').$type<Record<string, unknown>>().default({}).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('account_settings_audit_logs_actor_idx').on(table.actorUserId, table.createdAt),
+    index('account_settings_audit_logs_created_at_idx').on(table.createdAt),
+  ],
+);
+

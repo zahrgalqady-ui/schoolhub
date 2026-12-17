@@ -43,6 +43,7 @@ import { teachersRouter } from './server/routes/teachers.ts';
 import { timetableRouter } from './server/routes/timetable.ts';
 import { usersRouter } from './server/routes/users.ts';
 import { excelImportRouter } from './server/routes/excelImport.ts';
+import { settingsRouter } from './server/routes/settings.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -87,6 +88,7 @@ async function startServer(): Promise<void> {
   app.use('/api/dashboard', dashboardRouter);
   app.use('/api/sync', syncOperationsRouter);
   app.use('/api/excel', excelImportRouter);
+  app.use('/api/settings', settingsRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
@@ -128,6 +130,7 @@ async function startServer(): Promise<void> {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         ws: { server: httpServer },
         hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
       },

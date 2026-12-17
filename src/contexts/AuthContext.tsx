@@ -19,6 +19,7 @@ interface AuthContextValue {
   logout: () => Promise<void>;
   switchLanguage: (lang: SupportedLang) => Promise<void>;
   enterPreview: (role: UserRole) => void;
+  updateCurrentUser: (user: AuthUser) => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -156,11 +157,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const switchLanguage = async (lang: SupportedLang): Promise<void> => {
     setAppLanguage(lang);
     if (previewUser) {
-      setPreviewUser(buildPreviewUser(previewUser.role, lang));
+      setPreviewUser({ ...previewUser, preferredLang: lang });
       return;
     }
     if (meQuery.data) {
       await langMutation.mutateAsync(lang);
+    }
+  };
+
+  const updateCurrentUser = (nextUser: AuthUser): void => {
+    if (previewUser) {
+      setPreviewUser(nextUser);
+    } else {
+      queryClient.setQueryData(AUTH_QUERY_KEY, nextUser);
+    }
+    if (nextUser.preferredLang === 'ar' || nextUser.preferredLang === 'en') {
+      setAppLanguage(nextUser.preferredLang);
     }
   };
 
@@ -175,6 +187,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         logout: () => logoutMutation.mutateAsync(),
         switchLanguage,
         enterPreview,
+        updateCurrentUser,
       }}
     >
       {children}

@@ -13,6 +13,10 @@ import { ensureBaseRoles, getDb } from '../db.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { backgroundJobs, groups, roles, students, users } from '../schema.ts';
+import {
+  assertAccountCreationAllowed,
+  loadEffectiveAccountSettings,
+} from '../services/accountSettings.service.ts';
 
 export const jobsRouter = Router();
 
@@ -197,12 +201,46 @@ jobsRouter.get(
 
 jobsRouter.post(
   '/bulk-students',
+  (req, res, next) => {
+    const rawStudents =
+      typeof req.body === 'object' &&
+      req.body !== null &&
+      Array.isArray((req.body as { students?: unknown[] }).students)
+        ? (req.body as { students: unknown[] }).students
+        : [];
+    res.locals.studentLangProvided = rawStudents.map(
+      (item) =>
+        typeof item === 'object' &&
+        item !== null &&
+        (item as { preferredLang?: unknown }).preferredLang !== undefined,
+    );
+    next();
+  },
   validateRequest({ body: bulkImportStudentsSchema }),
   async (req, res, next) => {
     try {
       const db = getDb();
       const authUser = req.authUser!;
       const input = bulkImportStudentsSchema.parse(req.body);
+      const settings = await loadEffectiveAccountSettings(db);
+      const creationGate = assertAccountCreationAllowed(settings, 'student');
+      if (!creationGate.allowed) {
+        res.status(creationGate.status).json({
+          error: creationGate.error,
+          code: creationGate.code,
+        });
+        return;
+      }
+
+      const langProvidedFlags = Array.isArray(res.locals.studentLangProvided)
+        ? (res.locals.studentLangProvided as boolean[])
+        : [];
+      const normalizedStudents = input.students.map((student, idx) => ({
+        ...student,
+        preferredLang: langProvidedFlags[idx]
+          ? student.preferredLang
+          : settings.defaultPreferredLang,
+      }));
 
       await ensureBaseRoles();
       const [studentRole] = await db
@@ -217,7 +255,7 @@ jobsRouter.post(
       }
 
       const distinctGroupIds = Array.from(
-        new Set(input.students.map((s) => s.groupId).filter((id): id is string => Boolean(id))),
+        new Set(normalizedStudents.map((s) => s.groupId).filter((id): id is string => Boolean(id))),
       );
       if (distinctGroupIds.length > 0) {
         const validGroups = await db
@@ -235,14 +273,14 @@ jobsRouter.post(
         .values({
           type: 'bulk_student_import',
           status: 'processing',
-          totalItems: input.students.length,
+          totalItems: normalizedStudents.length,
           processedItems: 0,
           createdBy: authUser.id,
         })
         .returning();
 
       setImmediate(() => {
-        void processBulkStudentImportJob(jobRow.id, studentRole.id, input.students);
+        void processBulkStudentImportJob(jobRow.id, studentRole.id, normalizedStudents);
       });
 
       res.status(202).json({
