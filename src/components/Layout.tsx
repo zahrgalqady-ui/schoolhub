@@ -20,7 +20,7 @@ import {
   UsersRound,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { NavLink, useNavigate } from 'react-router-dom';
 import type {
@@ -79,6 +79,7 @@ export function Layout({ pageTitle, children }: LayoutProps) {
   const notificationsQuery = useQuery<NotificationsResponseDto>({
     queryKey: ['notifications', 'bell'],
     enabled: !isPreviewMode && Boolean(user),
+    staleTime: 10_000,
     refetchInterval: 15_000,
     queryFn: () => apiRequest<NotificationsResponseDto>('/api/notifications?limit=12&offset=0'),
   });
@@ -171,74 +172,78 @@ export function Layout({ pageTitle, children }: LayoutProps) {
 
   const isStaff = user?.role === 'admin' || user?.role === 'teacher';
 
-  const navItems = [
-    {
-      to: '/',
-      label: t('nav.overview'),
-      icon: LayoutDashboard,
-      visible: true,
-    },
-    {
-      to: '/timetable',
-      label: t('nav.timetable'),
-      icon: CalendarDays,
-      visible: true,
-    },
-    {
-      to: '/lessons',
-      label: t('nav.lessons'),
-      icon: BookText,
-      visible: true,
-    },
-    {
-      to: '/attendance',
-      label: t('nav.attendance'),
-      icon: ClipboardCheck,
-      visible: true,
-    },
-    {
-      to: '/messages',
-      label: t('nav.messages'),
-      icon: MessageSquare,
-      visible: true,
-    },
-    {
-      to: '/groups',
-      label: t('nav.groups'),
-      icon: UsersRound,
-      visible: isStaff,
-    },
-    {
-      to: '/teachers',
-      label: t('nav.teachers'),
-      icon: GraduationCap,
-      visible: isStaff,
-    },
-    {
-      to: '/subjects',
-      label: t('nav.subjects'),
-      icon: BookOpen,
-      visible: isStaff,
-    },
-    {
-      to: '/setup',
-      label: t('nav.setup'),
-      icon: Building2,
-      visible: isStaff,
-    },
-    {
-      to: '/users',
-      label: t('nav.users'),
-      icon: Users,
-      visible: user?.role === 'admin',
-    },
-    {
-      to: '/catalog',
-      label: t('nav.catalog') || 'Catalog',
-      icon: BookOpen,
-      visible: true,
-    },
-  ].filter((item) => item.visible);
+  const navItems = useMemo(
+    () =>
+      [
+        {
+          to: '/',
+          label: t('nav.overview'),
+          icon: LayoutDashboard,
+          visible: true,
+        },
+        {
+          to: '/timetable',
+          label: t('nav.timetable'),
+          icon: CalendarDays,
+          visible: true,
+        },
+        {
+          to: '/lessons',
+          label: t('nav.lessons'),
+          icon: BookText,
+          visible: true,
+        },
+        {
+          to: '/attendance',
+          label: t('nav.attendance'),
+          icon: ClipboardCheck,
+          visible: true,
+        },
+        {
+          to: '/messages',
+          label: t('nav.messages'),
+          icon: MessageSquare,
+          visible: true,
+        },
+        {
+          to: '/groups',
+          label: t('nav.groups'),
+          icon: UsersRound,
+          visible: isStaff,
+        },
+        {
+          to: '/teachers',
+          label: t('nav.teachers'),
+          icon: GraduationCap,
+          visible: isStaff,
+        },
+        {
+          to: '/subjects',
+          label: t('nav.subjects'),
+          icon: BookOpen,
+          visible: isStaff,
+        },
+        {
+          to: '/setup',
+          label: t('nav.setup'),
+          icon: Building2,
+          visible: isStaff,
+        },
+        {
+          to: '/users',
+          label: t('nav.users'),
+          icon: Users,
+          visible: user?.role === 'admin',
+        },
+        {
+          to: '/catalog',
+          label: t('nav.catalog') || 'Catalog',
+          icon: BookOpen,
+          visible: true,
+        },
+      ].filter((item) => item.visible),
+    [isStaff, t, user?.role],
+  );
 
   const sidebarContent = (
     <div className="flex h-full flex-col bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800">

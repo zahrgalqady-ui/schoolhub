@@ -109,35 +109,33 @@ groupsRouter.get(
 
       const whereClause = and(...conditions);
 
-      const [groupRows, totalRows] = await Promise.all([
-        db
-          .select(groupColumns)
-          .from(groups)
-          .where(whereClause)
-          .orderBy(asc(groups.gradeLevel), asc(groups.name))
-          .limit(parsed.limit)
-          .offset(parsed.offset),
-        db.select({ total: count() }).from(groups).where(whereClause),
-      ]);
+      const studentCountsSubquery = db
+        .select({
+          groupId: students.groupId,
+          studentCount: sql<number>`count(*)::int`.as('student_count'),
+        })
+        .from(students)
+        .where(sql`${students.groupId} is not null`)
+        .groupBy(students.groupId)
+        .as('sc');
 
-      const groupIds = groupRows.map((g) => g.id);
-      const countMap = new Map<string, number>();
+      const groupRows = await db
+        .select({
+          ...groupColumns,
+          studentCount: sql<number>`coalesce(${studentCountsSubquery.studentCount}, 0)::int`,
+          totalCount: sql<number>`count(*) over()::int`,
+        })
+        .from(groups)
+        .leftJoin(studentCountsSubquery, eq(studentCountsSubquery.groupId, groups.id))
+        .where(whereClause)
+        .orderBy(asc(groups.gradeLevel), asc(groups.name))
+        .limit(parsed.limit)
+        .offset(parsed.offset);
 
-      if (groupIds.length > 0) {
-        const studentCountRows = await db
-          .select({
-            groupId: students.groupId,
-            studentCount: count(),
-          })
-          .from(students)
-          .where(inArray(students.groupId, groupIds))
-          .groupBy(students.groupId);
-
-        for (const row of studentCountRows) {
-          if (row.groupId) {
-            countMap.set(row.groupId, Number(row.studentCount));
-          }
-        }
+      let total = Number(groupRows[0]?.totalCount ?? 0);
+      if (groupRows.length === 0 && parsed.offset > 0) {
+        const [totalRow] = await db.select({ total: count() }).from(groups).where(whereClause);
+        total = Number(totalRow?.total ?? 0);
       }
 
       const items: GroupDto[] = groupRows.map((row) => ({
@@ -146,14 +144,14 @@ groupsRouter.get(
         gradeLevel: row.gradeLevel,
         academicYearId: row.academicYearId,
         academicYear: row.academicYear,
-        studentCount: countMap.get(row.id) ?? 0,
+        studentCount: Number(row.studentCount ?? 0),
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
       }));
 
       res.json({
         items,
-        total: Number(totalRows[0]?.total ?? 0),
+        total,
         limit: parsed.limit,
         offset: parsed.offset,
       });
@@ -240,11 +238,17 @@ groupsRouter.patch(
       const { id } = idParamSchema.parse(req.params);
       const input = updateGroupSchema.parse(req.body);
 
-      const [existing] = await db
-        .select(groupColumns)
-        .from(groups)
-        .where(eq(groups.id, id))
-        .limit(1);
+      const [[existing], yearRow] = await Promise.all([
+        db.select(groupColumns).from(groups).where(eq(groups.id, id)).limit(1),
+        input.academicYearId
+          ? db
+              .select({ id: academicYears.id, name: academicYears.name })
+              .from(academicYears)
+              .where(eq(academicYears.id, input.academicYearId))
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
+      ]);
       if (!existing) {
         res.status(404).json({ error: 'Group not found' });
         return;
@@ -255,11 +259,6 @@ groupsRouter.patch(
       let nextAcademicYear = input.academicYear ?? existing.academicYear;
 
       if (input.academicYearId) {
-        const [yearRow] = await db
-          .select({ id: academicYears.id, name: academicYears.name })
-          .from(academicYears)
-          .where(eq(academicYears.id, input.academicYearId))
-          .limit(1);
         if (!yearRow) {
           res.status(400).json({ error: 'Selected academic year does not exist' });
           return;

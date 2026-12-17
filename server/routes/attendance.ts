@@ -337,31 +337,14 @@ attendanceRouter.get(
           }
           conditions.push(eq(lessons.groupId, query.groupId));
         }
-      } else {
-        // admin or teacher
-        scopedGroups = await db
-          .select({
-            id: groups.id,
-            name: groups.name,
-            gradeLevel: groups.gradeLevel,
-            academicYear: groups.academicYear,
-          })
-          .from(groups)
-          .orderBy(asc(groups.gradeLevel), asc(groups.name));
+      }
 
+      const isStaff = authUser.role !== 'student' && authUser.role !== 'parent';
+
+      if (isStaff) {
         if (authUser.role === 'teacher') {
-          const myTeacherId = await getTeacherIdForUser(db, authUser.id);
-          if (!myTeacherId) {
-            res.json({
-              summary: [],
-              history: [],
-              scopedGroups,
-            } satisfies AttendanceReportResponseDto);
-            return;
-          }
-          conditions.push(eq(lessons.teacherId, myTeacherId));
+          conditions.push(eq(teachers.userId, authUser.id));
         }
-
         if (query.groupId) {
           conditions.push(eq(lessons.groupId, query.groupId));
         }
@@ -379,52 +362,84 @@ attendanceRouter.get(
 
       const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
-      const [summaryRows, historyRows] = await Promise.all([
-        db
-          .select({
-            studentId: students.id,
-            studentCode: students.studentCode,
-            studentName: users.fullName,
-            groupId: students.groupId,
-            groupName: groups.name,
-            totalLessons: sql<number>`count(*)::int`,
-            present: sql<number>`count(*) filter (where ${attendance.status} = 'present')::int`,
-            absent: sql<number>`count(*) filter (where ${attendance.status} = 'absent')::int`,
-            late: sql<number>`count(*) filter (where ${attendance.status} = 'late')::int`,
-            excused: sql<number>`count(*) filter (where ${attendance.status} = 'excused')::int`,
-          })
-          .from(attendance)
-          .innerJoin(lessons, eq(attendance.lessonId, lessons.id))
-          .innerJoin(students, eq(attendance.studentId, students.id))
-          .innerJoin(users, eq(students.userId, users.id))
-          .leftJoin(groups, eq(students.groupId, groups.id))
+      const summaryBaseQuery = db
+        .select({
+          studentId: students.id,
+          studentCode: students.studentCode,
+          studentName: users.fullName,
+          groupId: students.groupId,
+          groupName: groups.name,
+          totalLessons: sql<number>`count(*)::int`,
+          present: sql<number>`count(*) filter (where ${attendance.status} = 'present')::int`,
+          absent: sql<number>`count(*) filter (where ${attendance.status} = 'absent')::int`,
+          late: sql<number>`count(*) filter (where ${attendance.status} = 'late')::int`,
+          excused: sql<number>`count(*) filter (where ${attendance.status} = 'excused')::int`,
+        })
+        .from(attendance)
+        .innerJoin(lessons, eq(attendance.lessonId, lessons.id))
+        .innerJoin(students, eq(attendance.studentId, students.id))
+        .innerJoin(users, eq(students.userId, users.id))
+        .leftJoin(groups, eq(students.groupId, groups.id));
+
+      const historyBaseQuery = db
+        .select({
+          id: attendance.id,
+          lessonId: lessons.id,
+          lessonTitle: lessons.title,
+          lessonDate: lessons.lessonDate,
+          subjectName: subjects.name,
+          subjectNameAr: subjects.nameAr,
+          subjectColor: subjects.color,
+          studentId: students.id,
+          studentName: users.fullName,
+          status: attendance.status,
+          remarks: attendance.remarks,
+          recordedAt: attendance.recordedAt,
+        })
+        .from(attendance)
+        .innerJoin(lessons, eq(attendance.lessonId, lessons.id))
+        .innerJoin(subjects, eq(lessons.subjectId, subjects.id))
+        .innerJoin(students, eq(attendance.studentId, students.id))
+        .innerJoin(users, eq(students.userId, users.id));
+
+      const [staffGroups, myTeacherId, summaryRows, historyRows] = await Promise.all([
+        isStaff
+          ? db
+              .select({
+                id: groups.id,
+                name: groups.name,
+                gradeLevel: groups.gradeLevel,
+                academicYear: groups.academicYear,
+              })
+              .from(groups)
+              .orderBy(asc(groups.gradeLevel), asc(groups.name))
+          : Promise.resolve(scopedGroups),
+        authUser.role === 'teacher' ? getTeacherIdForUser(db, authUser.id) : Promise.resolve('skip'),
+        (authUser.role === 'teacher'
+          ? summaryBaseQuery.innerJoin(teachers, eq(lessons.teacherId, teachers.id))
+          : summaryBaseQuery
+        )
           .where(whereClause)
           .groupBy(students.id, students.studentCode, users.fullName, students.groupId, groups.name)
           .orderBy(asc(users.fullName)),
-        db
-          .select({
-            id: attendance.id,
-            lessonId: lessons.id,
-            lessonTitle: lessons.title,
-            lessonDate: lessons.lessonDate,
-            subjectName: subjects.name,
-            subjectNameAr: subjects.nameAr,
-            subjectColor: subjects.color,
-            studentId: students.id,
-            studentName: users.fullName,
-            status: attendance.status,
-            remarks: attendance.remarks,
-            recordedAt: attendance.recordedAt,
-          })
-          .from(attendance)
-          .innerJoin(lessons, eq(attendance.lessonId, lessons.id))
-          .innerJoin(subjects, eq(lessons.subjectId, subjects.id))
-          .innerJoin(students, eq(attendance.studentId, students.id))
-          .innerJoin(users, eq(students.userId, users.id))
+        (authUser.role === 'teacher'
+          ? historyBaseQuery.innerJoin(teachers, eq(lessons.teacherId, teachers.id))
+          : historyBaseQuery
+        )
           .where(whereClause)
           .orderBy(desc(lessons.lessonDate), desc(attendance.recordedAt))
           .limit(60),
       ]);
+
+      scopedGroups = staffGroups;
+      if (authUser.role === 'teacher' && !myTeacherId) {
+        res.json({
+          summary: [],
+          history: [],
+          scopedGroups,
+        } satisfies AttendanceReportResponseDto);
+        return;
+      }
 
       const summary: AttendanceReportSummaryRowDto[] = summaryRows.map((row) => {
         const total = Number(row.totalLessons);

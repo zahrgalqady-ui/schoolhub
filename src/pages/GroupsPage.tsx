@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, Pencil, Plus, RefreshCw, Trash2, UsersRound, WifiOff, X } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import type { z } from 'zod';
@@ -110,12 +110,14 @@ export function GroupsPage() {
   const yearsQuery = useQuery<PaginatedResponse<AcademicYearDto>>({
     queryKey: ['academic-years', 'lookup'],
     enabled: !isPreviewMode,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<AcademicYearDto>>('/api/academic-years?limit=50&offset=0'),
   });
 
   const groupsQuery = useQuery<PaginatedResponse<GroupDto>>({
     queryKey: ['groups', { yearFilter, limit: PAGE_LIMIT, offset }],
     enabled: !isPreviewMode,
+    staleTime: 15_000,
     queryFn: () => {
       const params = new URLSearchParams({
         limit: String(PAGE_LIMIT),
@@ -131,6 +133,7 @@ export function GroupsPage() {
   const allStudentsQuery = useQuery<PaginatedResponse<GroupStudentDto>>({
     queryKey: ['students', 'directory'],
     enabled: !isPreviewMode && rosterGroup !== null,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<GroupStudentDto>>('/api/students?limit=100&offset=0'),
   });
 
@@ -401,19 +404,28 @@ export function GroupsPage() {
     );
   };
 
-  const availableYears = isPreviewMode
-    ? Array.from(new Set(previewGroups.map((g) => g.academicYear)))
-    : Array.from(
-        new Set([
-          ...(yearsQuery.data?.items.map((y) => y.name) ?? []),
-          ...(groupsQuery.data?.items.map((g) => g.academicYear) ?? []),
-        ]),
-      );
+  const selectedStudentIdSet = useMemo(() => new Set(selectedStudentIds), [selectedStudentIds]);
 
-  const filteredPreview =
-    yearFilter === 'all'
-      ? previewGroups
-      : previewGroups.filter((g) => g.academicYear === yearFilter);
+  const availableYears = useMemo(
+    () =>
+      isPreviewMode
+        ? Array.from(new Set(previewGroups.map((g) => g.academicYear)))
+        : Array.from(
+            new Set([
+              ...(yearsQuery.data?.items.map((y) => y.name) ?? []),
+              ...(groupsQuery.data?.items.map((g) => g.academicYear) ?? []),
+            ]),
+          ),
+    [groupsQuery.data?.items, isPreviewMode, previewGroups, yearsQuery.data?.items],
+  );
+
+  const filteredPreview = useMemo(
+    () =>
+      yearFilter === 'all'
+        ? previewGroups
+        : previewGroups.filter((g) => g.academicYear === yearFilter),
+    [previewGroups, yearFilter],
+  );
 
   const items = isPreviewMode
     ? filteredPreview.slice(offset, offset + PAGE_LIMIT)
@@ -908,7 +920,7 @@ export function GroupsPage() {
                 </div>
               ) : (
                 rosterStudents.map((student) => {
-                  const checked = selectedStudentIds.includes(student.id);
+                  const checked = selectedStudentIdSet.has(student.id);
                   return (
                     <label
                       key={student.id}

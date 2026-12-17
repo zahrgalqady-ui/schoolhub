@@ -128,25 +128,28 @@ announcementsRouter.get(
         } else {
           conditions.push(isNull(announcements.groupId));
         }
-      } else {
-        scopedGroups = await db
-          .select({
-            id: groups.id,
-            name: groups.name,
-            gradeLevel: groups.gradeLevel,
-            academicYear: groups.academicYear,
-          })
-          .from(groups)
-          .orderBy(asc(groups.gradeLevel), asc(groups.name));
+      }
 
-        if (query.groupId) {
-          conditions.push(eq(announcements.groupId, query.groupId));
-        }
+      const isStaff = authUser.role !== 'student' && authUser.role !== 'parent';
+
+      if (isStaff && query.groupId) {
+        conditions.push(eq(announcements.groupId, query.groupId));
       }
 
       const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
-      const [rows, totalRows] = await Promise.all([
+      const [staffGroups, rows, totalRows] = await Promise.all([
+        isStaff
+          ? db
+              .select({
+                id: groups.id,
+                name: groups.name,
+                gradeLevel: groups.gradeLevel,
+                academicYear: groups.academicYear,
+              })
+              .from(groups)
+              .orderBy(asc(groups.gradeLevel), asc(groups.name))
+          : Promise.resolve(scopedGroups),
         db
           .select({
             id: announcements.id,
@@ -169,6 +172,8 @@ announcementsRouter.get(
           .offset(query.offset),
         db.select({ total: count() }).from(announcements).where(whereClause),
       ]);
+
+      scopedGroups = staffGroups;
 
       const items: AnnouncementDto[] = rows.map((row) => ({
         id: row.id,

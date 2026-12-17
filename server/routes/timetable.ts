@@ -307,24 +307,28 @@ timetableRouter.get(
       const db = getDb();
       const authUser = req.authUser!;
       const query = timetableQuerySchema.parse(req.query);
-      const weekDays = await fetchActiveWeekDays(db);
+      const scopeOnly = query.scopeOnly === 'true';
 
       const conditions = [];
       let scopedGroups: TimetableScopeGroupSummary[] = [];
       let myTeacherId: string | null = null;
 
       if (authUser.role === 'student') {
-        const [studentRow] = await db
-          .select({
-            groupId: students.groupId,
-            groupName: groups.name,
-            gradeLevel: groups.gradeLevel,
-            academicYear: groups.academicYear,
-          })
-          .from(students)
-          .leftJoin(groups, eq(students.groupId, groups.id))
-          .where(eq(students.userId, authUser.id))
-          .limit(1);
+        const [weekDays, studentRows] = await Promise.all([
+          fetchActiveWeekDays(db),
+          db
+            .select({
+              groupId: students.groupId,
+              groupName: groups.name,
+              gradeLevel: groups.gradeLevel,
+              academicYear: groups.academicYear,
+            })
+            .from(students)
+            .leftJoin(groups, eq(students.groupId, groups.id))
+            .where(eq(students.userId, authUser.id))
+            .limit(1),
+        ]);
+        const studentRow = studentRows[0];
 
         if (!studentRow?.groupId || !studentRow.groupName) {
           res.json({
@@ -349,21 +353,47 @@ timetableRouter.get(
             academicYear: studentRow.academicYear ?? '',
           },
         ];
+        if (scopeOnly) {
+          res.json({
+            items: [],
+            weekDays,
+            scopedGroups,
+            myTeacherId: null,
+          } satisfies TimetableResponseDto);
+          return;
+        }
         conditions.push(eq(timetableEntries.groupId, studentRow.groupId));
-      } else if (authUser.role === 'parent') {
-        const childRows = await db
-          .select({
-            groupId: students.groupId,
-            groupName: groups.name,
-            gradeLevel: groups.gradeLevel,
-            academicYear: groups.academicYear,
-            studentName: users.fullName,
-          })
-          .from(parentStudents)
-          .innerJoin(students, eq(parentStudents.studentId, students.id))
-          .innerJoin(users, eq(students.userId, users.id))
-          .leftJoin(groups, eq(students.groupId, groups.id))
-          .where(eq(parentStudents.parentUserId, authUser.id));
+        if (query.day) {
+          conditions.push(eq(timetableEntries.day, query.day));
+        }
+
+        const items = await fetchEnrichedTimetableEntries(db, conditions);
+        res.json({
+          items,
+          weekDays,
+          scopedGroups,
+          myTeacherId: null,
+        } satisfies TimetableResponseDto);
+        return;
+      }
+
+      if (authUser.role === 'parent') {
+        const [weekDays, childRows] = await Promise.all([
+          fetchActiveWeekDays(db),
+          db
+            .select({
+              groupId: students.groupId,
+              groupName: groups.name,
+              gradeLevel: groups.gradeLevel,
+              academicYear: groups.academicYear,
+              studentName: users.fullName,
+            })
+            .from(parentStudents)
+            .innerJoin(students, eq(parentStudents.studentId, students.id))
+            .innerJoin(users, eq(students.userId, users.id))
+            .leftJoin(groups, eq(students.groupId, groups.id))
+            .where(eq(parentStudents.parentUserId, authUser.id)),
+        ]);
 
         const allowedGroupIds = new Set<string>();
         const groupMap = new Map<string, TimetableScopeGroupSummary>();
@@ -402,18 +432,53 @@ timetableRouter.get(
         } else {
           conditions.push(inArray(timetableEntries.groupId, Array.from(allowedGroupIds)));
         }
-      } else {
-        // admin or teacher
-        if (authUser.role === 'teacher') {
-          const [teacherRow] = await db
-            .select({ id: teachers.id })
-            .from(teachers)
-            .where(eq(teachers.userId, authUser.id))
-            .limit(1);
-          myTeacherId = teacherRow?.id ?? null;
+        if (scopeOnly) {
+          res.json({
+            items: [],
+            weekDays,
+            scopedGroups,
+            myTeacherId: null,
+          } satisfies TimetableResponseDto);
+          return;
+        }
+        if (query.day) {
+          conditions.push(eq(timetableEntries.day, query.day));
         }
 
-        const allGroups = await db
+        const items = await fetchEnrichedTimetableEntries(db, conditions);
+        res.json({
+          items,
+          weekDays,
+          scopedGroups,
+          myTeacherId: null,
+        } satisfies TimetableResponseDto);
+        return;
+      }
+
+      // admin or teacher: run independent metadata & entries queries in a single parallel batch
+      if (query.groupId) {
+        conditions.push(eq(timetableEntries.groupId, query.groupId));
+      }
+      if (query.teacherId) {
+        conditions.push(eq(timetableEntries.teacherId, query.teacherId));
+      }
+      if (query.roomId) {
+        conditions.push(eq(timetableEntries.roomId, query.roomId));
+      }
+      if (query.day) {
+        conditions.push(eq(timetableEntries.day, query.day));
+      }
+
+      const [weekDays, teacherRows, allGroups, items] = await Promise.all([
+        fetchActiveWeekDays(db),
+        authUser.role === 'teacher'
+          ? db
+              .select({ id: teachers.id })
+              .from(teachers)
+              .where(eq(teachers.userId, authUser.id))
+              .limit(1)
+          : Promise.resolve([]),
+        db
           .select({
             id: groups.id,
             name: groups.name,
@@ -421,26 +486,12 @@ timetableRouter.get(
             academicYear: groups.academicYear,
           })
           .from(groups)
-          .orderBy(asc(groups.gradeLevel), asc(groups.name));
+          .orderBy(asc(groups.gradeLevel), asc(groups.name)),
+        scopeOnly ? Promise.resolve([]) : fetchEnrichedTimetableEntries(db, conditions),
+      ]);
 
-        scopedGroups = allGroups;
-
-        if (query.groupId) {
-          conditions.push(eq(timetableEntries.groupId, query.groupId));
-        }
-        if (query.teacherId) {
-          conditions.push(eq(timetableEntries.teacherId, query.teacherId));
-        }
-        if (query.roomId) {
-          conditions.push(eq(timetableEntries.roomId, query.roomId));
-        }
-      }
-
-      if (query.day) {
-        conditions.push(eq(timetableEntries.day, query.day));
-      }
-
-      const items = await fetchEnrichedTimetableEntries(db, conditions);
+      myTeacherId = teacherRows[0]?.id ?? null;
+      scopedGroups = allGroups;
 
       res.json({
         items,

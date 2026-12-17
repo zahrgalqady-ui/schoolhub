@@ -219,6 +219,9 @@ export function SetupPage() {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['periods'] });
+      void queryClient.invalidateQueries({ queryKey: ['timetable'] });
+      void queryClient.invalidateQueries({ queryKey: ['lessons'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       setIsPeriodModalOpen(false);
       setEditingPeriod(null);
       setFormError(null);
@@ -231,6 +234,9 @@ export function SetupPage() {
     onSuccess: () => {
       setActionError(null);
       void queryClient.invalidateQueries({ queryKey: ['periods'] });
+      void queryClient.invalidateQueries({ queryKey: ['timetable'] });
+      void queryClient.invalidateQueries({ queryKey: ['lessons'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     },
     onError: (error) => {
       setActionError(error instanceof ApiError ? error.message : t('common.error'));

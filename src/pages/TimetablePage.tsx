@@ -479,31 +479,36 @@ export function TimetablePage() {
   const periodsQuery = useQuery<PaginatedResponse<PeriodDto>>({
     queryKey: ['periods', 'timetable'],
     enabled: !isPreviewMode,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<PeriodDto>>('/api/periods?limit=100&offset=0'),
   });
 
   const subjectsQuery = useQuery<PaginatedResponse<SubjectDto>>({
     queryKey: ['subjects', 'timetable'],
     enabled: !isPreviewMode && isStaff,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<SubjectDto>>('/api/subjects?limit=100&offset=0'),
   });
 
   const teachersQuery = useQuery<PaginatedResponse<TeacherDto>>({
     queryKey: ['teachers', 'timetable'],
     enabled: !isPreviewMode && isStaff,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<TeacherDto>>('/api/teachers?limit=100&offset=0'),
   });
 
   const roomsQuery = useQuery<PaginatedResponse<RoomDto>>({
     queryKey: ['rooms', 'timetable'],
     enabled: !isPreviewMode && isStaff,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<RoomDto>>('/api/rooms?limit=100&offset=0'),
   });
 
   const scopeQuery = useQuery<TimetableResponseDto>({
     queryKey: ['timetable-scope'],
     enabled: !isPreviewMode,
-    queryFn: () => apiRequest<TimetableResponseDto>('/api/timetable'),
+    staleTime: 30_000,
+    queryFn: () => apiRequest<TimetableResponseDto>('/api/timetable?scopeOnly=true'),
   });
 
   const groupsList = isPreviewMode
@@ -586,6 +591,7 @@ export function TimetablePage() {
   const timetableQuery = useQuery<TimetableResponseDto>({
     queryKey: timetableQueryKey,
     enabled: canFetchGrid,
+    staleTime: 15_000,
     queryFn: () => {
       const params = new URLSearchParams();
       if (activeFilterParams.groupId) params.set('groupId', activeFilterParams.groupId);

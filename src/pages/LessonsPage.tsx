@@ -301,6 +301,13 @@ function getStatusVisual(status: LessonStatus) {
   }
 }
 
+function getLocalIsoDate(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function LessonsPage() {
   const { t, i18n } = useTranslation();
   const { user, isPreviewMode } = useAuth();
@@ -341,6 +348,7 @@ export function LessonsPage() {
   const lessonsQuery = useQuery<LessonsListResponseDto>({
     queryKey: ['lessons', { statusFilter, groupFilter, subjectFilter }],
     enabled: !isPreviewMode,
+    staleTime: 15_000,
     queryFn: () => {
       const params = new URLSearchParams({ limit: '50', offset: '0' });
       if (statusFilter !== 'all') params.set('status', statusFilter);
@@ -353,24 +361,28 @@ export function LessonsPage() {
   const subjectsQuery = useQuery<PaginatedResponse<SubjectDto>>({
     queryKey: ['subjects', 'all'],
     enabled: !isPreviewMode,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<SubjectDto>>('/api/subjects?limit=100&offset=0'),
   });
 
   const groupsQuery = useQuery<PaginatedResponse<GroupDto>>({
     queryKey: ['groups', 'all'],
     enabled: !isPreviewMode && isStaff,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<GroupDto>>('/api/groups?limit=100&offset=0'),
   });
 
   const teachersQuery = useQuery<PaginatedResponse<TeacherDto>>({
     queryKey: ['teachers', 'all'],
     enabled: !isPreviewMode && isAdmin,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<TeacherDto>>('/api/teachers?limit=100&offset=0'),
   });
 
   const periodsQuery = useQuery<PaginatedResponse<PeriodDto>>({
     queryKey: ['periods', 'all'],
     enabled: !isPreviewMode && isStaff,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<PeriodDto>>('/api/periods?limit=100&offset=0'),
   });
 
@@ -419,28 +431,36 @@ export function LessonsPage() {
     });
   }, [isPreviewMode, lessonsQuery.data, previewLessons, statusFilter, groupFilter, subjectFilter]);
 
-  const scopedGroups: TimetableScopeGroupSummary[] = isPreviewMode
-    ? PREVIEW_GROUPS
-    : isStaff
-      ? (groupsQuery.data?.items ?? []).map((g) => ({
-          id: g.id,
-          name: g.name,
-          gradeLevel: g.gradeLevel,
-          academicYear: g.academicYear,
-        }))
-      : (lessonsQuery.data?.scopedGroups ?? []);
+  const scopedGroups: TimetableScopeGroupSummary[] = useMemo(
+    () =>
+      isPreviewMode
+        ? PREVIEW_GROUPS
+        : isStaff
+          ? (groupsQuery.data?.items ?? []).map((g) => ({
+              id: g.id,
+              name: g.name,
+              gradeLevel: g.gradeLevel,
+              academicYear: g.academicYear,
+            }))
+          : (lessonsQuery.data?.scopedGroups ?? []),
+    [groupsQuery.data?.items, isPreviewMode, isStaff, lessonsQuery.data?.scopedGroups],
+  );
 
   const subjects = isPreviewMode ? PREVIEW_SUBJECTS : (subjectsQuery.data?.items ?? []);
   const teachersList = isPreviewMode ? PREVIEW_TEACHERS : (teachersQuery.data?.items ?? []);
-  const activePeriods = (isPreviewMode ? PREVIEW_PERIODS : (periodsQuery.data?.items ?? [])).filter(
-    (p) => !p.isBreak,
+  const activePeriods = useMemo(
+    () =>
+      (isPreviewMode ? PREVIEW_PERIODS : (periodsQuery.data?.items ?? [])).filter(
+        (p) => !p.isBreak,
+      ),
+    [isPreviewMode, periodsQuery.data?.items],
   );
 
   const form = useForm<LessonFormValues, unknown, CreateLessonInput>({
     resolver: zodResolver(createLessonSchema),
     defaultValues: {
       title: '',
-      lessonDate: new Date().toISOString().slice(0, 10),
+      lessonDate: getLocalIsoDate(),
       subjectId: '',
       groupId: '',
       teacherId: undefined,
@@ -473,6 +493,9 @@ export function LessonsPage() {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['lessons'] });
+      void queryClient.invalidateQueries({ queryKey: ['lesson-attendance'] });
+      void queryClient.invalidateQueries({ queryKey: ['attendance-reports'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       setIsLessonModalOpen(false);
       setEditingLesson(null);
       setFormError(null);
@@ -485,7 +508,9 @@ export function LessonsPage() {
       apiRequest<{ ok: boolean; id: string }>(`/api/lessons/${id}`, { method: 'DELETE' }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['lessons'] });
+      void queryClient.invalidateQueries({ queryKey: ['lesson-attendance'] });
       void queryClient.invalidateQueries({ queryKey: ['attendance-reports'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       setDeletingLessonId(null);
       setActionError(null);
     },
@@ -501,6 +526,7 @@ export function LessonsPage() {
       void queryClient.invalidateQueries({ queryKey: ['lessons'] });
       void queryClient.invalidateQueries({ queryKey: ['lesson-attendance'] });
       void queryClient.invalidateQueries({ queryKey: ['attendance-reports'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       setAttendanceLesson(null);
       setAttendanceError(null);
       setToastMessage(t('attendance.savedToast'));
@@ -513,7 +539,7 @@ export function LessonsPage() {
     setFormError(null);
     form.reset({
       title: '',
-      lessonDate: new Date().toISOString().slice(0, 10),
+      lessonDate: getLocalIsoDate(),
       subjectId: subjects[0]?.id ?? '',
       groupId: scopedGroups[0]?.id ?? '',
       teacherId: isAdmin ? teachersList[0]?.id : undefined,
@@ -1158,7 +1184,10 @@ export function LessonsPage() {
                     {t('lessons.fields.period')}
                   </label>
                   <select
-                    {...form.register('periodId')}
+                    {...form.register('periodId', {
+                      setValueAs: (value: unknown) =>
+                        typeof value === 'string' && value.trim() === '' ? null : value,
+                    })}
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
                   >
                     <option value="">{t('lessons.fields.noPeriod')}</option>
@@ -1168,6 +1197,11 @@ export function LessonsPage() {
                       </option>
                     ))}
                   </select>
+                  {form.formState.errors.periodId && (
+                    <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">
+                      {form.formState.errors.periodId.message}
+                    </p>
+                  )}
                 </div>
               </div>
 

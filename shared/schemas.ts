@@ -400,6 +400,7 @@ export const timetableQuerySchema = z.object({
   teacherId: uuidSchema.optional(),
   roomId: uuidSchema.optional(),
   day: weekDaySchema.optional(),
+  scopeOnly: z.enum(['true', 'false']).optional(),
 });
 export type TimetableQuery = z.infer<typeof timetableQuerySchema>;
 
@@ -487,6 +488,28 @@ export function isSafeHttpUrl(raw: string): boolean {
 
 const isoDateRegexPhase4 = /^\d{4}-\d{2}-\d{2}$/;
 
+export function isValidIsoCalendarDate(value: string): boolean {
+  if (!isoDateRegexPhase4.test(value)) {
+    return false;
+  }
+  const [yearStr, monthStr, dayStr] = value.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  return (
+    utc.getUTCFullYear() === year &&
+    utc.getUTCMonth() === month - 1 &&
+    utc.getUTCDate() === day
+  );
+}
+
+export const isoCalendarDateSchema = z
+  .string()
+  .trim()
+  .regex(isoDateRegexPhase4, 'Use YYYY-MM-DD format')
+  .refine(isValidIsoCalendarDate, 'Invalid calendar date');
+
 export const lessonFileInputSchema = z.object({
   title: z.string().trim().min(1, 'Attachment title is required').max(200),
   url: z
@@ -501,7 +524,7 @@ export type LessonFileInput = z.infer<typeof lessonFileInputSchema>;
 
 export const createLessonSchema = z.object({
   title: z.string().trim().min(2, 'Lesson title is required').max(200),
-  lessonDate: z.string().trim().regex(isoDateRegexPhase4, 'Use YYYY-MM-DD format'),
+  lessonDate: isoCalendarDateSchema,
   subjectId: uuidSchema,
   groupId: uuidSchema,
   teacherId: uuidSchema.optional(),
@@ -522,8 +545,8 @@ export const listLessonsQuerySchema = paginationQuerySchema.extend({
   subjectId: uuidSchema.optional(),
   teacherId: uuidSchema.optional(),
   status: lessonStatusSchema.optional(),
-  dateFrom: z.string().trim().regex(isoDateRegexPhase4).optional(),
-  dateTo: z.string().trim().regex(isoDateRegexPhase4).optional(),
+  dateFrom: isoCalendarDateSchema.optional(),
+  dateTo: isoCalendarDateSchema.optional(),
 });
 export type ListLessonsQuery = z.infer<typeof listLessonsQuerySchema>;
 
@@ -542,8 +565,8 @@ export type BatchAttendanceInput = z.infer<typeof batchAttendanceSchema>;
 export const attendanceReportQuerySchema = z.object({
   groupId: uuidSchema.optional(),
   studentId: uuidSchema.optional(),
-  dateFrom: z.string().trim().regex(isoDateRegexPhase4).optional(),
-  dateTo: z.string().trim().regex(isoDateRegexPhase4).optional(),
+  dateFrom: isoCalendarDateSchema.optional(),
+  dateTo: isoCalendarDateSchema.optional(),
 });
 export type AttendanceReportQuery = z.infer<typeof attendanceReportQuerySchema>;
 

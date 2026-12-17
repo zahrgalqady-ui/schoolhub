@@ -19,8 +19,6 @@ import {
   backgroundJobs,
   groups,
   lessons,
-  messages,
-  notifications,
   parentStudents,
   periods,
   roles,
@@ -52,19 +50,11 @@ dashboardRouter.get('/', async (req, res, next) => {
     const authUser = req.authUser!;
     const todayDay: WeekDay = JS_DAY_TO_WEEK_DAY[new Date().getDay()] ?? 'mon';
 
-    let teacherId: string | null = null;
     let studentProfile: { id: string; groupId: string | null } | null = null;
     let parentStudentIds: string[] = [];
     let parentGroupIds: string[] = [];
 
-    if (authUser.role === 'teacher') {
-      const [tRow] = await db
-        .select({ id: teachers.id })
-        .from(teachers)
-        .where(eq(teachers.userId, authUser.id))
-        .limit(1);
-      teacherId = tRow?.id ?? null;
-    } else if (authUser.role === 'student') {
+    if (authUser.role === 'student') {
       const [sRow] = await db
         .select({ id: students.id, groupId: students.groupId })
         .from(students)
@@ -83,12 +73,12 @@ dashboardRouter.get('/', async (req, res, next) => {
       );
     }
 
+    const isTeacher = authUser.role === 'teacher';
+
     // Build scope filters for lessons / timetable / announcements / attendance
     const timetableScope = (() => {
       if (authUser.role === 'admin') return undefined;
-      if (authUser.role === 'teacher') {
-        return teacherId ? eq(timetableEntries.teacherId, teacherId) : sql`false`;
-      }
+      if (isTeacher) return eq(teachers.userId, authUser.id);
       if (authUser.role === 'student') {
         return studentProfile?.groupId
           ? eq(timetableEntries.groupId, studentProfile.groupId)
@@ -101,9 +91,7 @@ dashboardRouter.get('/', async (req, res, next) => {
 
     const lessonScope = (() => {
       if (authUser.role === 'admin') return undefined;
-      if (authUser.role === 'teacher') {
-        return teacherId ? eq(lessons.teacherId, teacherId) : sql`false`;
-      }
+      if (isTeacher) return eq(teachers.userId, authUser.id);
       if (authUser.role === 'student') {
         return studentProfile?.groupId ? eq(lessons.groupId, studentProfile.groupId) : sql`false`;
       }
@@ -111,7 +99,7 @@ dashboardRouter.get('/', async (req, res, next) => {
     })();
 
     const announcementScope = (() => {
-      if (authUser.role === 'admin' || authUser.role === 'teacher') return undefined;
+      if (authUser.role === 'admin' || isTeacher) return undefined;
       if (authUser.role === 'student') {
         return studentProfile?.groupId
           ? or(isNull(announcements.groupId), eq(announcements.groupId, studentProfile.groupId))
@@ -124,9 +112,7 @@ dashboardRouter.get('/', async (req, res, next) => {
 
     const attendanceScope = (() => {
       if (authUser.role === 'admin') return undefined;
-      if (authUser.role === 'teacher') {
-        return teacherId ? eq(lessons.teacherId, teacherId) : sql`false`;
-      }
+      if (isTeacher) return eq(teachers.userId, authUser.id);
       if (authUser.role === 'student') {
         return studentProfile ? eq(attendance.studentId, studentProfile.id) : sql`false`;
       }
@@ -135,39 +121,81 @@ dashboardRouter.get('/', async (req, res, next) => {
         : sql`false`;
     })();
 
+    const lessonsCountSubquery = (
+      isTeacher
+        ? db
+            .select({ c: count() })
+            .from(lessons)
+            .innerJoin(teachers, eq(lessons.teacherId, teachers.id))
+            .where(lessonScope)
+        : db.select({ c: count() }).from(lessons).where(lessonScope)
+    );
+
+    const attendanceStatsSubquery = (
+      isTeacher
+        ? db
+            .select({
+              stats: sql<{ total: number; attended: number }>`json_build_object(
+                'total', count(*)::int,
+                'attended', count(*) filter (where ${attendance.status} in ('present', 'late'))::int
+              )`,
+            })
+            .from(attendance)
+            .innerJoin(lessons, eq(attendance.lessonId, lessons.id))
+            .innerJoin(teachers, eq(lessons.teacherId, teachers.id))
+            .where(attendanceScope)
+        : db
+            .select({
+              stats: sql<{ total: number; attended: number }>`json_build_object(
+                'total', count(*)::int,
+                'attended', count(*) filter (where ${attendance.status} in ('present', 'late'))::int
+              )`,
+            })
+            .from(attendance)
+            .innerJoin(lessons, eq(attendance.lessonId, lessons.id))
+            .where(attendanceScope)
+    );
+
+    const homeworkBaseQuery = db
+      .select({
+        id: lessons.id,
+        title: lessons.title,
+        lessonDate: lessons.lessonDate,
+        subjectName: subjects.name,
+        subjectNameAr: subjects.nameAr,
+        subjectColor: subjects.color,
+        groupName: groups.name,
+        homework: lessons.homework,
+      })
+      .from(lessons)
+      .innerJoin(subjects, eq(lessons.subjectId, subjects.id))
+      .innerJoin(groups, eq(lessons.groupId, groups.id));
+
     const [
-      groupsCountRows,
-      teachersCountRows,
-      studentsCountRows,
-      lessonsCountRows,
-      unreadMessagesRows,
-      unreadNotifsRows,
-      attendanceRateRows,
+      statsRows,
       todayScheduleRows,
       recentAnnouncementRows,
       homeworkRows,
       jobRows,
     ] = await Promise.all([
-      db.select({ total: count() }).from(groups),
-      db.select({ total: count() }).from(teachers),
-      db.select({ total: count() }).from(students),
-      db.select({ total: count() }).from(lessons).where(lessonScope),
-      db
-        .select({ total: count() })
-        .from(messages)
-        .where(and(eq(messages.recipientId, authUser.id), eq(messages.isRead, false))),
-      db
-        .select({ total: count() })
-        .from(notifications)
-        .where(and(eq(notifications.userId, authUser.id), eq(notifications.isRead, false))),
-      db
-        .select({
-          total: sql<number>`count(*)::int`,
-          attended: sql<number>`count(*) filter (where ${attendance.status} in ('present', 'late'))::int`,
-        })
-        .from(attendance)
-        .innerJoin(lessons, eq(attendance.lessonId, lessons.id))
-        .where(attendanceScope),
+      db.execute<{
+        groups_count: number;
+        teachers_count: number;
+        students_count: number;
+        lessons_count: number;
+        unread_messages: number;
+        unread_notifications: number;
+        attendance_stats: { total: number; attended: number } | null;
+      }>(sql`
+        SELECT
+          (SELECT count(*)::int FROM schoolhub.groups) AS groups_count,
+          (SELECT count(*)::int FROM schoolhub.teachers) AS teachers_count,
+          (SELECT count(*)::int FROM schoolhub.students) AS students_count,
+          (${lessonsCountSubquery})::int AS lessons_count,
+          (SELECT count(*)::int FROM schoolhub.messages WHERE recipient_id = ${authUser.id} AND is_read = false) AS unread_messages,
+          (SELECT count(*)::int FROM schoolhub.notifications WHERE user_id = ${authUser.id} AND is_read = false) AS unread_notifications,
+          (${attendanceStatsSubquery}) AS attendance_stats
+      `),
       db
         .select({
           id: timetableEntries.id,
@@ -212,20 +240,10 @@ dashboardRouter.get('/', async (req, res, next) => {
         .where(announcementScope)
         .orderBy(desc(announcements.createdAt))
         .limit(5),
-      db
-        .select({
-          id: lessons.id,
-          title: lessons.title,
-          lessonDate: lessons.lessonDate,
-          subjectName: subjects.name,
-          subjectNameAr: subjects.nameAr,
-          subjectColor: subjects.color,
-          groupName: groups.name,
-          homework: lessons.homework,
-        })
-        .from(lessons)
-        .innerJoin(subjects, eq(lessons.subjectId, subjects.id))
-        .innerJoin(groups, eq(lessons.groupId, groups.id))
+      (isTeacher
+        ? homeworkBaseQuery.innerJoin(teachers, eq(lessons.teacherId, teachers.id))
+        : homeworkBaseQuery
+      )
         .where(
           and(
             lessonScope,
@@ -234,15 +252,22 @@ dashboardRouter.get('/', async (req, res, next) => {
             ne(lessons.status, 'cancelled'),
           ),
         )
-        .orderBy(desc(lessons.lessonDate))
+        .orderBy(desc(lessons.lessonDate), desc(lessons.createdAt))
         .limit(5),
       authUser.role === 'admin'
         ? db.select().from(backgroundJobs).orderBy(desc(backgroundJobs.createdAt)).limit(5)
         : Promise.resolve([]),
     ]);
 
-    const attTotal = Number(attendanceRateRows[0]?.total ?? 0);
-    const attAttended = Number(attendanceRateRows[0]?.attended ?? 0);
+    const scalarRow = statsRows[0];
+    const groupsCount = Number(scalarRow?.groups_count ?? 0);
+    const teachersCount = Number(scalarRow?.teachers_count ?? 0);
+    const studentsCount = Number(scalarRow?.students_count ?? 0);
+    const lessonsCount = Number(scalarRow?.lessons_count ?? 0);
+    const unreadMessages = Number(scalarRow?.unread_messages ?? 0);
+    const unreadNotifications = Number(scalarRow?.unread_notifications ?? 0);
+    const attTotal = Number(scalarRow?.attendance_stats?.total ?? 0);
+    const attAttended = Number(scalarRow?.attendance_stats?.attended ?? 0);
     const attendanceRate = attTotal > 0 ? Math.round((attAttended / attTotal) * 100) : null;
 
     const todaySchedule: DashboardTimetableItemDto[] = todayScheduleRows.map((row) => ({
@@ -306,15 +331,15 @@ dashboardRouter.get('/', async (req, res, next) => {
               ? studentProfile?.groupId
                 ? 1
                 : 0
-              : Number(groupsCountRows[0]?.total ?? 0),
-        teachersCount: Number(teachersCountRows[0]?.total ?? 0),
+              : groupsCount,
+        teachersCount,
         studentsCount:
           authUser.role === 'parent'
             ? parentStudentIds.length
-            : Number(studentsCountRows[0]?.total ?? 0),
-        lessonsCount: Number(lessonsCountRows[0]?.total ?? 0),
-        unreadMessages: Number(unreadMessagesRows[0]?.total ?? 0),
-        unreadNotifications: Number(unreadNotifsRows[0]?.total ?? 0),
+            : studentsCount,
+        lessonsCount,
+        unreadMessages,
+        unreadNotifications,
         attendanceRate,
       },
       todaySchedule,

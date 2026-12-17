@@ -103,6 +103,7 @@ export function TeachersPage() {
   const teachersQuery = useQuery<PaginatedResponse<TeacherDto>>({
     queryKey: ['teachers', { limit: PAGE_LIMIT, offset }],
     enabled: !isPreviewMode,
+    staleTime: 15_000,
     queryFn: () =>
       apiRequest<PaginatedResponse<TeacherDto>>(
         `/api/teachers?limit=${PAGE_LIMIT}&offset=${offset}`,
@@ -112,6 +113,7 @@ export function TeachersPage() {
   const subjectsQuery = useQuery<PaginatedResponse<SubjectDto>>({
     queryKey: ['subjects', 'lookup'],
     enabled: !isPreviewMode,
+    staleTime: 30_000,
     queryFn: () => apiRequest<PaginatedResponse<SubjectDto>>('/api/subjects?limit=100&offset=0'),
   });
 

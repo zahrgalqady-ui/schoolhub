@@ -138,14 +138,31 @@ export async function resolveTeacherAssignedGroupIds(
   db: AppDatabase,
   userId: string,
 ): Promise<string[]> {
-  const [teacherId, currentYear] = await Promise.all([
-    getTeacherIdForUser(db, userId),
-    getCurrentAcademicYear(db),
-  ]);
-  if (!teacherId || !currentYear) {
+  const sanitizedUserId = typeof userId === 'string' ? userId.trim() : '';
+  if (!sanitizedUserId) {
     return [];
   }
-  return getAssignedGroupIdsForTeacher(db, teacherId, currentYear);
+
+  const rows = await db
+    .selectDistinct({ groupId: timetableEntries.groupId })
+    .from(teachers)
+    .innerJoin(users, eq(teachers.userId, users.id))
+    .innerJoin(academicYears, eq(academicYears.isCurrent, true))
+    .innerJoin(timetableEntries, eq(timetableEntries.teacherId, teachers.id))
+    .innerJoin(groups, eq(timetableEntries.groupId, groups.id))
+    .where(
+      and(
+        eq(teachers.userId, sanitizedUserId),
+        eq(users.isActive, true),
+        isNull(groups.deletedAt),
+        or(
+          eq(groups.academicYearId, academicYears.id),
+          and(isNull(groups.academicYearId), eq(groups.academicYear, academicYears.name)),
+        ),
+      ),
+    );
+
+  return rows.map((r) => r.groupId);
 }
 
 /**

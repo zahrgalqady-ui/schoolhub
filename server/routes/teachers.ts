@@ -1,5 +1,5 @@
 import bcrypt from 'bcryptjs';
-import { asc, count, eq, inArray } from 'drizzle-orm';
+import { asc, count, eq, inArray, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import {
   assignTeacherSubjectsSchema,
@@ -76,70 +76,92 @@ teachersRouter.get(
       const authUser = req.authUser!;
       const parsed = paginationQuerySchema.parse(req.query);
 
+      const subjectsJsonSql = sql<TeacherSubjectSummary[]>`coalesce((
+        SELECT json_agg(
+          json_build_object(
+            'id', s.id,
+            'name', s.name,
+            'nameAr', s.name_ar,
+            'code', s.code,
+            'color', s.color
+          )
+          ORDER BY s.name ASC
+        )
+        FROM schoolhub.teacher_subjects ts
+        INNER JOIN schoolhub.subjects s ON s.id = ts.subject_id
+        WHERE ts.teacher_id = ${teachers.id}
+      ), '[]'::json)`;
+
       if (authUser.role !== 'admin') {
         // OD-02: Separate SQL column projection so sensitive fields are never fetched or serialized.
         // Only active teacher accounts are exposed to non-admin directory callers.
-        const [rows, totalRows] = await Promise.all([
-          db
-            .select({
-              id: teachers.id,
-              fullName: users.fullName,
-              specialization: teachers.specialization,
-            })
-            .from(teachers)
-            .innerJoin(users, eq(teachers.userId, users.id))
-            .where(eq(users.isActive, true))
-            .orderBy(asc(users.fullName))
-            .limit(parsed.limit)
-            .offset(parsed.offset),
-          db
+        const rows = await db
+          .select({
+            id: teachers.id,
+            fullName: users.fullName,
+            specialization: teachers.specialization,
+            subjects: subjectsJsonSql,
+            totalCount: sql<number>`count(*) over()::int`,
+          })
+          .from(teachers)
+          .innerJoin(users, eq(teachers.userId, users.id))
+          .where(eq(users.isActive, true))
+          .orderBy(asc(users.fullName))
+          .limit(parsed.limit)
+          .offset(parsed.offset);
+
+        let total = Number(rows[0]?.totalCount ?? 0);
+        if (rows.length === 0 && parsed.offset > 0) {
+          const [totalRow] = await db
             .select({ total: count() })
             .from(teachers)
             .innerJoin(users, eq(teachers.userId, users.id))
-            .where(eq(users.isActive, true)),
-        ]);
-
-        const subjectMap = await loadTeacherSubjectsMap(rows.map((r) => r.id));
+            .where(eq(users.isActive, true));
+          total = Number(totalRow?.total ?? 0);
+        }
 
         const items: LimitedTeacherDto[] = rows.map((row) => ({
           id: row.id,
           fullName: row.fullName,
           specialization: row.specialization,
-          subjects: subjectMap.get(row.id) ?? [],
+          subjects: Array.isArray(row.subjects) ? row.subjects : [],
         }));
 
         res.json({
           items,
-          total: Number(totalRows[0]?.total ?? 0),
+          total,
           limit: parsed.limit,
           offset: parsed.offset,
         });
         return;
       }
 
-      const [rows, totalRows] = await Promise.all([
-        db
-          .select({
-            id: teachers.id,
-            userId: teachers.userId,
-            fullName: users.fullName,
-            username: users.username,
-            email: users.email,
-            isActive: users.isActive,
-            employeeCode: teachers.employeeCode,
-            specialization: teachers.specialization,
-            phone: teachers.phone,
-            createdAt: teachers.createdAt,
-          })
-          .from(teachers)
-          .innerJoin(users, eq(teachers.userId, users.id))
-          .orderBy(asc(users.fullName))
-          .limit(parsed.limit)
-          .offset(parsed.offset),
-        db.select({ total: count() }).from(teachers),
-      ]);
+      const rows = await db
+        .select({
+          id: teachers.id,
+          userId: teachers.userId,
+          fullName: users.fullName,
+          username: users.username,
+          email: users.email,
+          isActive: users.isActive,
+          employeeCode: teachers.employeeCode,
+          specialization: teachers.specialization,
+          phone: teachers.phone,
+          subjects: subjectsJsonSql,
+          createdAt: teachers.createdAt,
+          totalCount: sql<number>`count(*) over()::int`,
+        })
+        .from(teachers)
+        .innerJoin(users, eq(teachers.userId, users.id))
+        .orderBy(asc(users.fullName))
+        .limit(parsed.limit)
+        .offset(parsed.offset);
 
-      const subjectMap = await loadTeacherSubjectsMap(rows.map((r) => r.id));
+      let total = Number(rows[0]?.totalCount ?? 0);
+      if (rows.length === 0 && parsed.offset > 0) {
+        const [totalRow] = await db.select({ total: count() }).from(teachers);
+        total = Number(totalRow?.total ?? 0);
+      }
 
       const items: TeacherDto[] = rows.map((row) => ({
         id: row.id,
@@ -151,13 +173,13 @@ teachersRouter.get(
         employeeCode: row.employeeCode,
         specialization: row.specialization,
         phone: row.phone,
-        subjects: subjectMap.get(row.id) ?? [],
+        subjects: Array.isArray(row.subjects) ? row.subjects : [],
         createdAt: row.createdAt.toISOString(),
       }));
 
       res.json({
         items,
-        total: Number(totalRows[0]?.total ?? 0),
+        total,
         limit: parsed.limit,
         offset: parsed.offset,
       });

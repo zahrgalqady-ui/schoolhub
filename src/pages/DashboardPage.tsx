@@ -12,7 +12,7 @@ import {
   Unplug,
   XCircle,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import {
@@ -106,11 +106,13 @@ export function DashboardPage() {
     queryKey: ['health', 'db'],
     queryFn: () => apiRequest<DbHealthResponse>('/api/health/db'),
     retry: false,
+    staleTime: 15_000,
   });
 
   const dashboardQuery = useQuery<DashboardSummaryDto>({
     queryKey: ['dashboard', user?.role],
     enabled: !isPreviewMode && Boolean(user),
+    staleTime: 15_000,
     queryFn: () => apiRequest<DashboardSummaryDto>('/api/dashboard'),
   });
 
@@ -132,67 +134,77 @@ export function DashboardPage() {
     },
   });
 
+  const summary: DashboardSummaryDto = useMemo(
+    () =>
+      isPreviewMode && user
+        ? buildPreviewDashboard(user.role)
+        : (dashboardQuery.data ?? {
+            role: user?.role ?? 'student',
+            todayDay: 'mon',
+            stats: {
+              groupsCount: 0,
+              teachersCount: 0,
+              studentsCount: 0,
+              lessonsCount: 0,
+              unreadMessages: 0,
+              unreadNotifications: 0,
+              attendanceRate: null,
+            },
+            todaySchedule: [],
+            recentAnnouncements: [],
+            upcomingHomework: [],
+            recentJobs: [],
+          }),
+    [dashboardQuery.data, isPreviewMode, user],
+  );
+
+  const formattedDate = useMemo(() => {
+    if (!user) return '';
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: 'medium',
+    }).format(new Date(user.createdAt));
+  }, [user]);
+
+  const kpiCards = useMemo(
+    () => [
+      ...(user?.role === 'admin' || user?.role === 'teacher'
+        ? [
+            {
+              label: t('dashboard.kpi.groups'),
+              value: String(summary.stats.groupsCount),
+              tone: 'text-slate-900 dark:text-slate-100',
+            },
+            {
+              label: t('dashboard.kpi.students'),
+              value: String(summary.stats.studentsCount),
+              tone: 'text-slate-900 dark:text-slate-100',
+            },
+          ]
+        : []),
+      {
+        label: t('dashboard.kpi.lessons'),
+        value: String(summary.stats.lessonsCount),
+        tone: 'text-slate-900 dark:text-slate-100',
+      },
+      {
+        label: t('dashboard.kpi.attendanceRate'),
+        value: summary.stats.attendanceRate !== null ? `${summary.stats.attendanceRate}%` : '—',
+        tone: 'text-emerald-700 dark:text-emerald-400',
+      },
+      {
+        label: t('dashboard.kpi.unreadMessages'),
+        value: String(summary.stats.unreadMessages),
+        tone: 'text-blue-700 dark:text-blue-400',
+      },
+    ],
+    [summary.stats, t, user?.role],
+  );
+
   if (!user) {
     return null;
   }
 
-  const summary: DashboardSummaryDto = isPreviewMode
-    ? buildPreviewDashboard(user.role)
-    : (dashboardQuery.data ?? {
-        role: user.role,
-        todayDay: 'mon',
-        stats: {
-          groupsCount: 0,
-          teachersCount: 0,
-          studentsCount: 0,
-          lessonsCount: 0,
-          unreadMessages: 0,
-          unreadNotifications: 0,
-          attendanceRate: null,
-        },
-        todaySchedule: [],
-        recentAnnouncements: [],
-        upcomingHomework: [],
-        recentJobs: [],
-      });
-
-  const formattedDate = new Intl.DateTimeFormat(undefined, {
-    dateStyle: 'medium',
-  }).format(new Date(user.createdAt));
-
   const isDetached = healthQuery.data?.detached === true;
-
-  const kpiCards = [
-    ...(user.role === 'admin' || user.role === 'teacher'
-      ? [
-          {
-            label: t('dashboard.kpi.groups'),
-            value: String(summary.stats.groupsCount),
-            tone: 'text-slate-900 dark:text-slate-100',
-          },
-          {
-            label: t('dashboard.kpi.students'),
-            value: String(summary.stats.studentsCount),
-            tone: 'text-slate-900 dark:text-slate-100',
-          },
-        ]
-      : []),
-    {
-      label: t('dashboard.kpi.lessons'),
-      value: String(summary.stats.lessonsCount),
-      tone: 'text-slate-900 dark:text-slate-100',
-    },
-    {
-      label: t('dashboard.kpi.attendanceRate'),
-      value: summary.stats.attendanceRate !== null ? `${summary.stats.attendanceRate}%` : '—',
-      tone: 'text-emerald-700 dark:text-emerald-400',
-    },
-    {
-      label: t('dashboard.kpi.unreadMessages'),
-      value: String(summary.stats.unreadMessages),
-      tone: 'text-blue-700 dark:text-blue-400',
-    },
-  ];
 
   return (
     <Layout pageTitle={t('dashboard.title')}>

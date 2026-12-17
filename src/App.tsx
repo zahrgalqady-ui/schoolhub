@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { ReactNode } from 'react';
+import { lazy, Suspense, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import type { UserRole } from '../shared/schemas.ts';
@@ -7,18 +7,41 @@ import { Layout } from './components/Layout.tsx';
 import { AuthProvider, useAuth } from './contexts/AuthContext.tsx';
 import { SyncProvider } from './contexts/SyncContext.tsx';
 import { ThemeProvider } from './contexts/ThemeContext.tsx';
-import { AttendancePage } from './pages/AttendancePage.tsx';
-import { DashboardPage } from './pages/DashboardPage.tsx';
-import { GroupsPage } from './pages/GroupsPage.tsx';
-import { LessonsPage } from './pages/LessonsPage.tsx';
-import { LoginPage } from './pages/LoginPage.tsx';
-import { MessagesPage } from './pages/MessagesPage.tsx';
-import { SetupPage } from './pages/SetupPage.tsx';
-import { SubjectsPage } from './pages/SubjectsPage.tsx';
-import { TeachersPage } from './pages/TeachersPage.tsx';
-import { TimetablePage } from './pages/TimetablePage.tsx';
-import { UsersPage } from './pages/UsersPage.tsx';
-import SchoolHubCatalog from './pages/CatalogPage.tsx';
+
+const LoginPage = lazy(() =>
+  import('./pages/LoginPage.tsx').then((m) => ({ default: m.LoginPage })),
+);
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage.tsx').then((m) => ({ default: m.DashboardPage })),
+);
+const TimetablePage = lazy(() =>
+  import('./pages/TimetablePage.tsx').then((m) => ({ default: m.TimetablePage })),
+);
+const LessonsPage = lazy(() =>
+  import('./pages/LessonsPage.tsx').then((m) => ({ default: m.LessonsPage })),
+);
+const AttendancePage = lazy(() =>
+  import('./pages/AttendancePage.tsx').then((m) => ({ default: m.AttendancePage })),
+);
+const MessagesPage = lazy(() =>
+  import('./pages/MessagesPage.tsx').then((m) => ({ default: m.MessagesPage })),
+);
+const GroupsPage = lazy(() =>
+  import('./pages/GroupsPage.tsx').then((m) => ({ default: m.GroupsPage })),
+);
+const TeachersPage = lazy(() =>
+  import('./pages/TeachersPage.tsx').then((m) => ({ default: m.TeachersPage })),
+);
+const SubjectsPage = lazy(() =>
+  import('./pages/SubjectsPage.tsx').then((m) => ({ default: m.SubjectsPage })),
+);
+const SetupPage = lazy(() =>
+  import('./pages/SetupPage.tsx').then((m) => ({ default: m.SetupPage })),
+);
+const UsersPage = lazy(() =>
+  import('./pages/UsersPage.tsx').then((m) => ({ default: m.UsersPage })),
+);
+const SchoolHubCatalog = lazy(() => import('./pages/CatalogPage.tsx'));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -28,6 +51,15 @@ const queryClient = new QueryClient({
     },
   },
 });
+
+function RouteLoadingFallback() {
+  const { t } = useTranslation();
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#090d16] text-sm text-slate-600 dark:text-slate-400">
+      {t('common.loading')}
+    </div>
+  );
+}
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const { user, isLoading } = useAuth();
@@ -87,109 +119,111 @@ export default function App() {
         <AuthProvider>
           <SyncProvider>
             <BrowserRouter>
-            <Routes>
-              <Route path="/login" element={<LoginPage />} />
-              <Route
-                path="/"
-                element={
-                  <RequireAuth>
-                    <DashboardPage />
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/timetable"
-                element={
-                  <RequireAuth>
-                    <TimetablePage />
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/lessons"
-                element={
-                  <RequireAuth>
-                    <LessonsPage />
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/attendance"
-                element={
-                  <RequireAuth>
-                    <AttendancePage />
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/messages"
-                element={
-                  <RequireAuth>
-                    <MessagesPage />
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/groups"
-                element={
-                  <RequireAuth>
-                    <RequireRole allowed={['admin', 'teacher']}>
-                      <GroupsPage />
-                    </RequireRole>
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/teachers"
-                element={
-                  <RequireAuth>
-                    <RequireRole allowed={['admin', 'teacher']}>
-                      <TeachersPage />
-                    </RequireRole>
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/subjects"
-                element={
-                  <RequireAuth>
-                    <RequireRole allowed={['admin', 'teacher']}>
-                      <SubjectsPage />
-                    </RequireRole>
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/setup"
-                element={
-                  <RequireAuth>
-                    <RequireRole allowed={['admin', 'teacher']}>
-                      <SetupPage />
-                    </RequireRole>
-                  </RequireAuth>
-                }
-              />
-              <Route
-                path="/users"
-                element={
-                  <RequireAuth>
-                    <RequireRole allowed={['admin']}>
-                      <UsersPage />
-                    </RequireRole>
-                  </RequireAuth>
-                }
-              />
-               <Route
-                 path="/catalog"
-                 element={
-                   <RequireAuth>
-                     <SchoolHubCatalog />
-                   </RequireAuth>
-                 }
-               />
-               <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </BrowserRouter>
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <Routes>
+                  <Route path="/login" element={<LoginPage />} />
+                  <Route
+                    path="/"
+                    element={
+                      <RequireAuth>
+                        <DashboardPage />
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/timetable"
+                    element={
+                      <RequireAuth>
+                        <TimetablePage />
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/lessons"
+                    element={
+                      <RequireAuth>
+                        <LessonsPage />
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/attendance"
+                    element={
+                      <RequireAuth>
+                        <AttendancePage />
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/messages"
+                    element={
+                      <RequireAuth>
+                        <MessagesPage />
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/groups"
+                    element={
+                      <RequireAuth>
+                        <RequireRole allowed={['admin', 'teacher']}>
+                          <GroupsPage />
+                        </RequireRole>
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/teachers"
+                    element={
+                      <RequireAuth>
+                        <RequireRole allowed={['admin', 'teacher']}>
+                          <TeachersPage />
+                        </RequireRole>
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/subjects"
+                    element={
+                      <RequireAuth>
+                        <RequireRole allowed={['admin', 'teacher']}>
+                          <SubjectsPage />
+                        </RequireRole>
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/setup"
+                    element={
+                      <RequireAuth>
+                        <RequireRole allowed={['admin', 'teacher']}>
+                          <SetupPage />
+                        </RequireRole>
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/users"
+                    element={
+                      <RequireAuth>
+                        <RequireRole allowed={['admin']}>
+                          <UsersPage />
+                        </RequireRole>
+                      </RequireAuth>
+                    }
+                  />
+                  <Route
+                    path="/catalog"
+                    element={
+                      <RequireAuth>
+                        <SchoolHubCatalog />
+                      </RequireAuth>
+                    }
+                  />
+                  <Route path="*" element={<Navigate to="/" replace />} />
+                </Routes>
+              </Suspense>
+            </BrowserRouter>
           </SyncProvider>
         </AuthProvider>
       </ThemeProvider>
