@@ -75,7 +75,46 @@ export function Layout({ pageTitle, children }: LayoutProps) {
   const [unsentLogoutCount, setUnsentLogoutCount] = useState<number | null>(null);
   const [previewNotifs, setPreviewNotifs] = useState<NotificationDto[]>(PREVIEW_NOTIFICATIONS);
   const [infoModal, setInfoModal] = useState<{ title: string; content: string } | null>(null);
+  const [aiChatOpen, setAiChatOpen] = useState(false);
+  const [aiMessages, setAiMessages] = useState<Array<{ role: 'user' | 'assistant'; text: string }>>([
+    {
+      role: 'assistant',
+      text: i18n.language === 'ar'
+        ? 'أهلاً بك! أنا مساعد SchoolHub الذكي مدعوم بنظام Gemini. كيف يمكنني مساعدتك اليوم في جدول الحصص، الحضور، أو إدارة العمليات المدرسية للعام 2026/2027؟'
+        : 'Welcome! I am SchoolHub AI assistant powered by Gemini. How can I help you with timetables, attendance, or school operations for academic year 2026/2027?',
+    },
+  ]);
+  const [aiInput, setAiInput] = useState('');
+  const [isAiLoading, setIsAiLoading] = useState(false);
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const handleAiSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!aiInput.trim() || isAiLoading) return;
+    const userMsg = aiInput.trim();
+    setAiInput('');
+    setAiMessages((prev) => [...prev, { role: 'user', text: userMsg }]);
+    setIsAiLoading(true);
+    try {
+      const data = await apiRequest<{ reply: string }>('/api/ai/chat', {
+        method: 'POST',
+        body: { prompt: userMsg },
+      });
+      setAiMessages((prev) => [...prev, { role: 'assistant', text: data.reply }]);
+    } catch {
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          text: i18n.language === 'ar'
+            ? 'عذراً، حدث خطأ أثناء الاتصال بمساعد الذكاء الاصطناعي.'
+            : 'Sorry, an error occurred while communicating with the AI assistant.',
+        },
+      ]);
+    } finally {
+      setIsAiLoading(false);
+    }
+  };
 
   const currentLang: SupportedLang = i18n.language === 'ar' ? 'ar' : 'en';
   const nextLang: SupportedLang = currentLang === 'en' ? 'ar' : 'en';
@@ -398,18 +437,12 @@ export function Layout({ pageTitle, children }: LayoutProps) {
               {/* EduPage AI Button */}
               <button
                 type="button"
-                onClick={() =>
-                  setInfoModal({
-                    title: isAr ? 'المساعد الذكي للعمليات المدرسية' : 'School Operations AI Assistant',
-                    content: isAr
-                      ? 'مساعد الذكاء الاصطناعي المدرسي جاهز للمساعدة في تحليل الجداول، اقتراح الحصص البديلة، وإعداد تقارير الحضور والغياب للعام الدراسي 2026/2027.'
-                      : 'The SchoolHub AI assistant helps with automated schedule optimization, substitution planning, and attendance trend analytics for academic year 2026/2027.',
-                  })
-                }
-                className="hidden sm:inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 px-2.5 py-1.5 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors cursor-pointer"
+                onClick={() => setAiChatOpen(true)}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 px-2.5 py-1.5 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors cursor-pointer shadow-xs"
                 title={t('edupage.aiAssistant')}
               >
                 <span className="font-extrabold tracking-wide">AI</span>
+                <span>{isAr ? 'المساعد الذكي' : 'AI Assistant'}</span>
               </button>
 
               {/* EduPage Help Button */}
@@ -577,6 +610,82 @@ export function Layout({ pageTitle, children }: LayoutProps) {
                 {t('common.signOutAndDiscard', { defaultValue: 'Sign out & discard' })}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {aiChatOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg h-[80vh] max-h-[600px] rounded-2xl border border-blue-200 dark:border-blue-900 bg-white dark:bg-slate-900 flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-4 bg-blue-50/50 dark:bg-blue-950/30">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-white font-bold text-xs">
+                  AI
+                </div>
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    {isAr ? 'مساعد SchoolHub الذكي' : 'SchoolHub AI Assistant'}
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {isAr ? 'مدعوم بواسطة Google Gemini' : 'Powered by Google Gemini'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAiChatOpen(false)}
+                className="h-8 w-8 rounded-lg text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800 flex items-center justify-center"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {aiMessages.map((msg, idx) => (
+                <div
+                  key={idx}
+                  className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                >
+                  <div
+                    className={`max-w-[85%] rounded-2xl px-4 py-3 text-xs leading-relaxed ${
+                      msg.role === 'user'
+                        ? 'bg-blue-600 text-white rounded-se-sm'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 rounded-ss-sm'
+                    }`}
+                  >
+                    <p className="whitespace-pre-wrap">{msg.text}</p>
+                  </div>
+                </div>
+              ))}
+              {isAiLoading && (
+                <div className="flex justify-start">
+                  <div className="bg-slate-100 dark:bg-slate-800 rounded-2xl rounded-ss-sm px-4 py-3 text-xs text-slate-500 animate-pulse">
+                    {isAr ? 'جاري التفكير...' : 'Thinking...'}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <form onSubmit={handleAiSend} className="border-t border-slate-200 dark:border-slate-800 p-3 bg-slate-50/50 dark:bg-slate-900/50 flex items-center gap-2">
+              <input
+                type="text"
+                value={aiInput}
+                onChange={(e) => setAiInput(e.target.value)}
+                placeholder={isAr ? 'اكتب سؤالك هنا لمساعد الذكاء الاصطناعي...' : 'Ask AI assistant a question...'}
+                className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-600"
+              />
+              <button
+                type="submit"
+                disabled={isAiLoading || !aiInput.trim()}
+                className="rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 px-4 py-2.5 text-xs font-semibold text-white transition-colors cursor-pointer shrink-0"
+              >
+                {isAr ? 'إرسال' : 'Send'}
+              </button>
+            </form>
           </div>
         </div>
       )}

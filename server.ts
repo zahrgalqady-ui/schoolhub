@@ -44,6 +44,7 @@ import { usersRouter } from './server/routes/users.ts';
 import { excelImportRouter } from './server/routes/excelImport.ts';
 import { settingsRouter } from './server/routes/settings.ts';
 import { edupageRouter } from './server/routes/edupage.ts';
+import { aiRouter } from './server/routes/ai.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,6 +91,7 @@ async function startServer(): Promise<void> {
   app.use('/api/excel', excelImportRouter);
   app.use('/api/settings', settingsRouter);
   app.use('/api/edupage', edupageRouter);
+  app.use('/api/ai', aiRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
