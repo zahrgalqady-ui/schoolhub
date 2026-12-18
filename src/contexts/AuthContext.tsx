@@ -14,6 +14,8 @@ interface AuthContextValue {
   user: AuthUser | null;
   isLoading: boolean;
   isPreviewMode: boolean;
+  isTemporarilyOffline: boolean;
+  isOffline: boolean;
   login: (input: LoginInput) => Promise<AuthUser>;
   bootstrapAdmin: (input: BootstrapAdminInput) => Promise<AuthUser>;
   logout: () => Promise<void>;
@@ -67,15 +69,54 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [previewUser, setPreviewUser] = useState<AuthUser | null>(null);
 
+  const [isTemporarilyOffline, setIsTemporarilyOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+      ? !navigator.onLine
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      setIsTemporarilyOffline(false);
+      void queryClient.invalidateQueries({ queryKey: AUTH_QUERY_KEY });
+    };
+    const handleOffline = () => {
+      setIsTemporarilyOffline(true);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [queryClient]);
+
   const meQuery = useQuery<AuthUser | null>({
     queryKey: AUTH_QUERY_KEY,
     queryFn: async () => {
       try {
         const res = await apiRequest<{ user: AuthUser }>('/api/auth/me');
+        setIsTemporarilyOffline(false);
         return res.user;
       } catch (error) {
         if (error instanceof ApiError && error.status === 401) {
+          setIsTemporarilyOffline(false);
           return null;
+        }
+        // Network connectivity error or fetch rejection when offline
+        if (
+          error instanceof TypeError ||
+          (error instanceof Error &&
+            (error.message.includes('fetch') ||
+              error.message.includes('network') ||
+              error.message.includes('Failed to fetch') ||
+              error.message.includes('Network')))
+        ) {
+          setIsTemporarilyOffline(true);
+          // Return cached query data if present during temporary offline state, else null
+          const cached = queryClient.getQueryData<AuthUser | null>(AUTH_QUERY_KEY);
+          return cached ?? null;
         }
         throw error;
       }
@@ -182,6 +223,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user: previewUser ?? meQuery.data ?? null,
         isLoading: previewUser === null && meQuery.isLoading,
         isPreviewMode: previewUser !== null,
+        isTemporarilyOffline,
+        isOffline: isTemporarilyOffline,
         login: (input) => loginMutation.mutateAsync(input),
         bootstrapAdmin: (input) => bootstrapMutation.mutateAsync(input),
         logout: () => logoutMutation.mutateAsync(),

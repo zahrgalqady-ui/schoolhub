@@ -8,7 +8,6 @@ import helmet from 'helmet';
 import {
   ensureBaseRoles,
   ensureInitialAdminFromEnv,
-  ensureSchemaApplied,
   formatDbError,
   isDatabaseConfigured,
   isDbConnectivityError,
@@ -44,6 +43,7 @@ import { timetableRouter } from './server/routes/timetable.ts';
 import { usersRouter } from './server/routes/users.ts';
 import { excelImportRouter } from './server/routes/excelImport.ts';
 import { settingsRouter } from './server/routes/settings.ts';
+import { edupageRouter } from './server/routes/edupage.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -89,6 +89,7 @@ async function startServer(): Promise<void> {
   app.use('/api/sync', syncOperationsRouter);
   app.use('/api/excel', excelImportRouter);
   app.use('/api/settings', settingsRouter);
+  app.use('/api/edupage', edupageRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
@@ -163,7 +164,7 @@ async function startServer(): Promise<void> {
     setStartupReadiness('pending', null);
     void (async () => {
       try {
-        await ensureSchemaApplied();
+        // R0-A: Automatic schema/DDL migration on server startup is strictly disabled.
         await ensureBaseRoles();
         await ensureInitialAdminFromEnv();
         setLastStartupDbReason(null);

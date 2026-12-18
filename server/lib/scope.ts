@@ -99,7 +99,7 @@ export async function getTeacherIdForUser(
 
 /**
  * Returns distinct group IDs assigned to `teacherId` via `timetable_entries`
- * for the `currentAcademicYear` and non-deleted groups only (OD-08).
+ * for the `currentAcademicYear` only (OD-08).
  * Never uses `lessons` as a fallback or supplement.
  */
 export async function getAssignedGroupIdsForTeacher(
@@ -119,7 +119,6 @@ export async function getAssignedGroupIdsForTeacher(
     .where(
       and(
         eq(timetableEntries.teacherId, sanitizedTeacherId),
-        isNull(groups.deletedAt),
         or(
           eq(groups.academicYearId, currentAcademicYear.id),
           and(isNull(groups.academicYearId), eq(groups.academicYear, currentAcademicYear.name)),
@@ -154,7 +153,6 @@ export async function resolveTeacherAssignedGroupIds(
       and(
         eq(teachers.userId, sanitizedUserId),
         eq(users.isActive, true),
-        isNull(groups.deletedAt),
         or(
           eq(groups.academicYearId, academicYears.id),
           and(isNull(groups.academicYearId), eq(groups.academicYear, academicYears.name)),
@@ -166,7 +164,7 @@ export async function resolveTeacherAssignedGroupIds(
 }
 
 /**
- * Returns distinct non-deleted group IDs containing students linked to `parentUserId`
+ * Returns distinct group IDs containing students linked to `parentUserId`
  * via `parent_students`. Fails closed to `[]`.
  */
 export async function getAllowedGroupIdsForParent(
@@ -183,13 +181,13 @@ export async function getAllowedGroupIdsForParent(
     .from(parentStudents)
     .innerJoin(students, eq(parentStudents.studentId, students.id))
     .innerJoin(groups, eq(students.groupId, groups.id))
-    .where(and(eq(parentStudents.parentUserId, sanitizedUserId), isNull(groups.deletedAt)));
+    .where(eq(parentStudents.parentUserId, sanitizedUserId));
 
   return rows.map((r) => r.groupId).filter((id): id is string => id !== null);
 }
 
 /**
- * Returns the non-deleted group ID for the student linked to `studentUserId`.
+ * Returns the group ID for the student linked to `studentUserId`.
  * Fails closed to `null`.
  */
 export async function getGroupIdForStudent(
@@ -205,7 +203,7 @@ export async function getGroupIdForStudent(
     .select({ groupId: students.groupId })
     .from(students)
     .innerJoin(groups, eq(students.groupId, groups.id))
-    .where(and(eq(students.userId, sanitizedUserId), isNull(groups.deletedAt)))
+    .where(eq(students.userId, sanitizedUserId))
     .limit(1);
 
   return row?.groupId ?? null;

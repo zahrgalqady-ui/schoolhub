@@ -26,6 +26,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { NavLink, useNavigate } from 'react-router-dom';
 import type {
+  EduPageLiveBarResponseDto,
   NotificationDto,
   NotificationsResponseDto,
   SupportedLang,
@@ -73,10 +74,12 @@ export function Layout({ pageTitle, children }: LayoutProps) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [unsentLogoutCount, setUnsentLogoutCount] = useState<number | null>(null);
   const [previewNotifs, setPreviewNotifs] = useState<NotificationDto[]>(PREVIEW_NOTIFICATIONS);
+  const [infoModal, setInfoModal] = useState<{ title: string; content: string } | null>(null);
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
 
   const currentLang: SupportedLang = i18n.language === 'ar' ? 'ar' : 'en';
   const nextLang: SupportedLang = currentLang === 'en' ? 'ar' : 'en';
+  const isAr = currentLang === 'ar';
 
   const notificationsQuery = useQuery<NotificationsResponseDto>({
     queryKey: ['notifications', 'bell'],
@@ -84,6 +87,13 @@ export function Layout({ pageTitle, children }: LayoutProps) {
     staleTime: 10_000,
     refetchInterval: 15_000,
     queryFn: () => apiRequest<NotificationsResponseDto>('/api/notifications?limit=12&offset=0'),
+  });
+
+  const academicYearQuery = useQuery<EduPageLiveBarResponseDto>({
+    queryKey: ['edupage', 'live-bar', user?.role],
+    enabled: !isPreviewMode && Boolean(user),
+    staleTime: 30_000,
+    queryFn: () => apiRequest<EduPageLiveBarResponseDto>('/api/edupage/live-bar'),
   });
 
   const markReadMutation = useMutation({
@@ -306,6 +316,18 @@ export function Layout({ pageTitle, children }: LayoutProps) {
         })}
       </nav>
 
+      {/* EduPage Style Academic Year Selector at bottom of sidebar */}
+      <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
+        <span className="font-semibold">{t('edupage.academicYear')}:</span>
+        <div className="flex items-center gap-1 font-mono font-bold text-slate-800 dark:text-slate-200">
+          <span>
+            {isPreviewMode
+              ? '2026/2027'
+              : (academicYearQuery.data?.academicYearName ?? '2026/2027')}
+          </span>
+        </div>
+      </div>
+
       {user && (
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
           <div className="min-w-0">
@@ -373,6 +395,47 @@ export function Layout({ pageTitle, children }: LayoutProps) {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {/* EduPage AI Button */}
+              <button
+                type="button"
+                onClick={() =>
+                  setInfoModal({
+                    title: isAr ? 'المساعد الذكي للعمليات المدرسية' : 'School Operations AI Assistant',
+                    content: isAr
+                      ? 'مساعد الذكاء الاصطناعي المدرسي جاهز للمساعدة في تحليل الجداول، اقتراح الحصص البديلة، وإعداد تقارير الحضور والغياب للعام الدراسي 2026/2027.'
+                      : 'The SchoolHub AI assistant helps with automated schedule optimization, substitution planning, and attendance trend analytics for academic year 2026/2027.',
+                  })
+                }
+                className="hidden sm:inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 px-2.5 py-1.5 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors cursor-pointer"
+                title={t('edupage.aiAssistant')}
+              >
+                <span className="font-extrabold tracking-wide">AI</span>
+              </button>
+
+              {/* EduPage Help Button */}
+              <button
+                type="button"
+                onClick={() =>
+                  setInfoModal({
+                    title: isAr ? 'مركز الدعم والمساعدة' : 'Help & Support Center',
+                    content: isAr
+                      ? 'دليل النظام: للبدء في العام الدراسي الجديد 2026/2027، تأكد من استيراد المواد والقاعات من معالج الإعدادات، واستخدام معالج المستخدمين لإضافة المعلمين والطلاب.'
+                      : 'Documentation: To prepare for school year 2026/2027, ensure subjects and rooms are configured in Setup, and use the Accounts Wizard to enroll faculty and students.',
+                  })
+                }
+                className="hidden md:inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 px-2 py-1.5 cursor-pointer"
+              >
+                <span>? {t('edupage.getHelp')}</span>
+              </button>
+
+              {/* EduPage Logged In Role Pill matching the screenshot */}
+              {user && (
+                <div className="hidden xl:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  <span>{t('edupage.loggedAs', { role: t(`roles.${user.role}`) })}</span>
+                </div>
+              )}
+
               {/* Notification Bell with 15s polling */}
               <div className="relative" ref={notifContainerRef}>
                 <button
@@ -512,6 +575,32 @@ export function Layout({ pageTitle, children }: LayoutProps) {
                 className="rounded-lg bg-red-600 hover:bg-red-700 px-4 py-2 text-sm font-semibold text-white"
               >
                 {t('common.signOutAndDiscard', { defaultValue: 'Sign out & discard' })}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {infoModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 shadow-xl">
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+              {infoModal.title}
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              {infoModal.content}
+            </p>
+            <div className="flex items-center justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setInfoModal(null)}
+                className="rounded-lg bg-blue-600 hover:bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+              >
+                {t('edupage.close')}
               </button>
             </div>
           </div>

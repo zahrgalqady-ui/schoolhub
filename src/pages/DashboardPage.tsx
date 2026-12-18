@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
+  BarChart3,
   BookOpen,
   CalendarDays,
   CheckCircle2,
   Database,
+  LayoutGrid,
   Mail,
   Megaphone,
   RefreshCw,
@@ -19,9 +21,13 @@ import {
   USER_ROLES,
   type DashboardSummaryDto,
   type DbHealthResponse,
+  type EduPageLiveBarResponseDto,
   type ParentChildrenResponseDto,
   type StudentParentsResponseDto,
 } from '../../shared/schemas.ts';
+import { EduPageAlertBanners } from '../components/EduPageAlertBanners.tsx';
+import { EduPageLiveTimetableBar } from '../components/EduPageLiveTimetableBar.tsx';
+import { EduPageServicesGrid } from '../components/EduPageServicesGrid.tsx';
 import { Layout } from '../components/Layout.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { apiRequest } from '../lib/api.ts';
@@ -133,7 +139,16 @@ export function DashboardPage() {
     queryFn: () => fetchStudentParents(user!.id),
   });
 
+  const edupageLiveBarQuery = useQuery<EduPageLiveBarResponseDto>({
+    queryKey: ['edupage', 'live-bar', user?.role],
+    enabled: !isPreviewMode && Boolean(user),
+    staleTime: 15_000,
+    queryFn: () => apiRequest<EduPageLiveBarResponseDto>('/api/edupage/live-bar'),
+  });
+
   const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'services' | 'analytics'>('services');
+  const [requestedModal, setRequestedModal] = useState<string | null>(null);
 
   const toggleConnectionMutation = useMutation({
     mutationFn: (detached: boolean) =>
@@ -277,6 +292,77 @@ export function DashboardPage() {
             </div>
           )}
         </section>
+
+        {/* EduPage Live Timetable Today Bar */}
+        <EduPageLiveTimetableBar
+          slots={edupageLiveBarQuery.data?.slots}
+          isLoading={edupageLiveBarQuery.isLoading}
+          isPreviewMode={isPreviewMode}
+          academicYearName={edupageLiveBarQuery.data?.academicYearName}
+        />
+
+        {/* EduPage Alert Banners (Unpaid invoice & New school year transition) */}
+        <EduPageAlertBanners
+          isPreviewMode={isPreviewMode}
+          liveData={edupageLiveBarQuery.data}
+          onOpenPayments={() => {
+            setActiveTab('services');
+            setRequestedModal('payments');
+          }}
+        />
+
+        {/* View Mode Navigation Tabs: EduPage Services (25 Modules) vs Academic Analytics */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+          <div
+            className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
+            role="tablist"
+            aria-label={t('edupage.modulesTitle')}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'services'}
+              onClick={() => setActiveTab('services')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg transition-all cursor-pointer ${
+                activeTab === 'services'
+                  ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs font-bold'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <LayoutGrid className="h-4 w-4" />
+              <span>{t('edupage.tabServices')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'analytics'}
+              onClick={() => setActiveTab('analytics')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg transition-all cursor-pointer ${
+                activeTab === 'analytics'
+                  ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs font-bold'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <BarChart3 className="h-4 w-4" />
+              <span>{t('edupage.tabAnalytics')}</span>
+            </button>
+          </div>
+
+          <div className="text-xs text-slate-500 dark:text-slate-400">
+            {activeTab === 'services'
+              ? t('edupage.modulesSubtitle')
+              : `${t('dashboard.title')} · ${t(`days.${summary.todayDay}`)}`}
+          </div>
+        </div>
+
+        {activeTab === 'services' ? (
+          <EduPageServicesGrid
+            unreadMessagesCount={summary.stats.unreadMessages}
+            requestedModal={requestedModal}
+            onRequestedModalHandled={() => setRequestedModal(null)}
+          />
+        ) : (
+          <div className="space-y-6">
 
         {/* Role-specific KPI Row */}
         <section className="grid grid-cols-2 gap-4 lg:grid-cols-5">
@@ -690,6 +776,8 @@ export function DashboardPage() {
             )}
           </section>
         </div>
+        </div>
+        )}
       </div>
     </Layout>
   );

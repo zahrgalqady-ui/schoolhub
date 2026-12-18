@@ -57,7 +57,7 @@ function assertScopeSourceRules(rawSource: string): void {
   const codeOnly = stripCommentsAndStrings(rawSource);
 
   assert.ok(codeOnly.includes('timetableEntries'), 'scope.ts must use timetableEntries');
-  assert.ok(codeOnly.includes('isNull(groups.deletedAt)'), 'scope.ts must enforce groups.deletedAt IS NULL');
+  assert.ok(!codeOnly.includes('groups.deletedAt'), 'scope.ts must not query unapplied groups.deletedAt');
   assert.ok(
     codeOnly.includes('eq(academicYears.isCurrent, true)'),
     'scope.ts must verify academic_years.is_current = true',
@@ -292,16 +292,16 @@ async function main(): Promise<void> {
   // A1: Fixed W2-SRC-GROUPS IDOR assertion + negative self-tests
   await run(
     'W2-SRC-GROUPS',
-    '[source] groups.ts enforces role scoping, deletedAt IS NULL, pre-query IDOR check on /:id/students (with negative checks)',
+    '[source] groups.ts enforces role scoping, avoids deletedAt, pre-query IDOR check on /:id/students (with negative checks)',
     () => {
       const src = fs.readFileSync(path.resolve(process.cwd(), 'server/routes/groups.ts'), 'utf8');
       assert.ok(src.includes("requirePermission('groups.read'"));
       assert.ok(src.includes("requirePermission('groups.create'"));
       assert.ok(src.includes("requirePermission('groups.update'"));
-      assert.ok(src.includes("requirePermission('groups.delete'"));
+      assert.ok(src.includes("requirePermission('groups.archive'"));
       assert.ok(src.includes("requirePermission('students.read'"));
       assert.ok(src.includes("requirePermission('groups.assign_students'"));
-      assert.ok(src.includes('isNull(groups.deletedAt)'));
+      assert.ok(!src.includes('isNull(groups.deletedAt)'));
       assert.ok(src.includes('resolveTeacherAssignedGroupIds(db, authUser.id)'));
       assert.ok(src.includes('getGroupIdForStudent(db, authUser.id)'));
       assert.ok(src.includes('getAllowedGroupIdsForParent(db, authUser.id)'));

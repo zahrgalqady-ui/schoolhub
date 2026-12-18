@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
-import { and, eq, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, eq, ne, or, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import {
@@ -359,7 +359,7 @@ authRouter.get('/account', requireAuth, async (req, res, next) => {
           groupName: groups.name,
         })
         .from(students)
-        .leftJoin(groups, and(eq(students.groupId, groups.id), isNull(groups.deletedAt)))
+        .leftJoin(groups, eq(students.groupId, groups.id))
         .where(eq(students.userId, row.id))
         .limit(1);
 

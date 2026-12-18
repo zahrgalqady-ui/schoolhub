@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 import {
@@ -12,7 +12,7 @@ import {
   type GroupDto,
   type GroupStudentDto,
 } from '../../shared/schemas.ts';
-import { getDb } from '../db.ts';
+import { getDb, type AppDatabase } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import {
   getAllowedGroupIdsForParent,
@@ -48,7 +48,17 @@ import {
   users,
 } from '../schema.ts';
 
-export const groupsRouter = Router();
+/**
+ * Gate E2 group lifecycle schema readiness (`deleted_at`, `version`, triggers, outbox).
+ * Remains strictly `false` until migration `20261214000000_group_lifecycle_archive_and_outbox.sql`
+ * is explicitly approved, applied, and verified on the target database.
+ * Not overridable via request headers, query params, or environment variables.
+ */
+export const GROUP_LIFECYCLE_SCHEMA_READY = false as const;
+
+export function isGroupLifecycleSchemaReady(): boolean {
+  return GROUP_LIFECYCLE_SCHEMA_READY;
+}
 
 const listGroupsQuerySchema = paginationQuerySchema.extend({
   academicYear: z.string().trim().max(32).optional(),
@@ -65,330 +75,6 @@ const groupColumns = {
   createdAt: groups.createdAt,
   updatedAt: groups.updatedAt,
 };
-
-groupsRouter.use(requireAuth);
-
-groupsRouter.get(
-  '/',
-  requirePermission('groups.read', { legacyRoles: ['admin', 'teacher', 'student', 'parent'] }),
-  validateRequest({ query: listGroupsQuerySchema }),
-  async (req, res, next) => {
-    try {
-      const db = getDb();
-      const authUser = req.authUser!;
-      const parsed = listGroupsQuerySchema.parse(req.query);
-
-      const conditions = [isNull(groups.deletedAt)];
-
-      if (authUser.role === 'teacher') {
-        const assignedGroupIds = await resolveTeacherAssignedGroupIds(db, authUser.id);
-        if (assignedGroupIds.length === 0) {
-          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
-          return;
-        }
-        conditions.push(inArray(groups.id, assignedGroupIds));
-      } else if (authUser.role === 'student') {
-        const studentGroupId = await getGroupIdForStudent(db, authUser.id);
-        if (!studentGroupId) {
-          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
-          return;
-        }
-        conditions.push(eq(groups.id, studentGroupId));
-      } else if (authUser.role === 'parent') {
-        const allowedGroupIds = await getAllowedGroupIdsForParent(db, authUser.id);
-        if (allowedGroupIds.length === 0) {
-          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
-          return;
-        }
-        conditions.push(inArray(groups.id, allowedGroupIds));
-      }
-
-      if (parsed.academicYear) {
-        conditions.push(eq(groups.academicYear, parsed.academicYear));
-      }
-
-      const whereClause = and(...conditions);
-
-      const studentCountsSubquery = db
-        .select({
-          groupId: students.groupId,
-          studentCount: sql<number>`count(*)::int`.as('student_count'),
-        })
-        .from(students)
-        .where(sql`${students.groupId} is not null`)
-        .groupBy(students.groupId)
-        .as('sc');
-
-      const groupRows = await db
-        .select({
-          ...groupColumns,
-          studentCount: sql<number>`coalesce(${studentCountsSubquery.studentCount}, 0)::int`,
-          totalCount: sql<number>`count(*) over()::int`,
-        })
-        .from(groups)
-        .leftJoin(studentCountsSubquery, eq(studentCountsSubquery.groupId, groups.id))
-        .where(whereClause)
-        .orderBy(asc(groups.gradeLevel), asc(groups.name))
-        .limit(parsed.limit)
-        .offset(parsed.offset);
-
-      let total = Number(groupRows[0]?.totalCount ?? 0);
-      if (groupRows.length === 0 && parsed.offset > 0) {
-        const [totalRow] = await db.select({ total: count() }).from(groups).where(whereClause);
-        total = Number(totalRow?.total ?? 0);
-      }
-
-      const items: GroupDto[] = groupRows.map((row) => ({
-        id: row.id,
-        name: row.name,
-        gradeLevel: row.gradeLevel,
-        academicYearId: row.academicYearId,
-        academicYear: row.academicYear,
-        studentCount: Number(row.studentCount ?? 0),
-        createdAt: row.createdAt.toISOString(),
-        updatedAt: row.updatedAt.toISOString(),
-      }));
-
-      res.json({
-        items,
-        total,
-        limit: parsed.limit,
-        offset: parsed.offset,
-      });
-    } catch (error) {
-      next(error);
-    }
-  },
-);
-
-groupsRouter.post(
-  '/',
-  requirePermission('groups.create', { legacyRoles: ['admin'] }),
-  requireRole('admin'),
-  validateRequest({ body: createGroupSchema }),
-  async (req, res, next) => {
-    try {
-      const db = getDb();
-      const input = createGroupSchema.parse(req.body);
-
-      let resolvedYearName = input.academicYear;
-      if (input.academicYearId) {
-        const [yearRow] = await db
-          .select({ id: academicYears.id, name: academicYears.name })
-          .from(academicYears)
-          .where(eq(academicYears.id, input.academicYearId))
-          .limit(1);
-        if (!yearRow) {
-          res.status(400).json({ error: 'Selected academic year does not exist' });
-          return;
-        }
-        resolvedYearName = yearRow.name;
-      }
-
-      // Use explicit parameterized SQL INSERT so Drizzle does not emit unapplied
-      // Gate 3 columns (`version`, `deleted_at`) from `server/schema.ts`.
-      const insertedRows = await db.execute<{
-        id: string;
-        name: string;
-        grade_level: string;
-        academic_year_id: string | null;
-        academic_year: string;
-        created_at: Date | string;
-        updated_at: Date | string;
-      }>(sql`
-        INSERT INTO schoolhub.groups (name, grade_level, academic_year_id, academic_year)
-        VALUES (${input.name}, ${input.gradeLevel}, ${input.academicYearId ?? null}, ${resolvedYearName})
-        RETURNING id, name, grade_level, academic_year_id, academic_year, created_at, updated_at
-      `);
-      const created = insertedRows[0];
-      if (!created) {
-        throw new Error('Failed to create group');
-      }
-
-      const dto: GroupDto = {
-        id: created.id,
-        name: created.name,
-        gradeLevel: created.grade_level,
-        academicYearId: created.academic_year_id,
-        academicYear: created.academic_year,
-        studentCount: 0,
-        createdAt: new Date(created.created_at).toISOString(),
-        updatedAt: new Date(created.updated_at).toISOString(),
-      };
-
-      res.status(201).json({ group: dto });
-    } catch (error) {
-      if (getPgErrorCode(error) === '23505') {
-        res.status(409).json({ error: 'A group with this name already exists in this academic year' });
-        return;
-      }
-      next(error);
-    }
-  },
-);
-
-groupsRouter.patch(
-  '/:id',
-  requirePermission('groups.update', { legacyRoles: ['admin'] }),
-  requireRole('admin'),
-  validateRequest({ params: idParamSchema, body: updateGroupSchema }),
-  async (req, res, next) => {
-    try {
-      const db = getDb();
-      const { id } = idParamSchema.parse(req.params);
-      const input = updateGroupSchema.parse(req.body);
-
-      const [[existing], yearRow] = await Promise.all([
-        db.select(groupColumns).from(groups).where(eq(groups.id, id)).limit(1),
-        input.academicYearId
-          ? db
-              .select({ id: academicYears.id, name: academicYears.name })
-              .from(academicYears)
-              .where(eq(academicYears.id, input.academicYearId))
-              .limit(1)
-              .then((rows) => rows[0] ?? null)
-          : Promise.resolve(null),
-      ]);
-      if (!existing) {
-        res.status(404).json({ error: 'Group not found' });
-        return;
-      }
-
-      let nextAcademicYearId =
-        input.academicYearId !== undefined ? input.academicYearId : existing.academicYearId;
-      let nextAcademicYear = input.academicYear ?? existing.academicYear;
-
-      if (input.academicYearId) {
-        if (!yearRow) {
-          res.status(400).json({ error: 'Selected academic year does not exist' });
-          return;
-        }
-        nextAcademicYearId = yearRow.id;
-        nextAcademicYear = yearRow.name;
-      }
-
-      const [updated] = await db
-        .update(groups)
-        .set({
-          name: input.name ?? existing.name,
-          gradeLevel: input.gradeLevel ?? existing.gradeLevel,
-          academicYearId: nextAcademicYearId,
-          academicYear: nextAcademicYear,
-          updatedAt: new Date(),
-        })
-        .where(eq(groups.id, id))
-        .returning(groupColumns);
-
-      if (!updated) {
-        res.status(404).json({ error: 'Group not found' });
-        return;
-      }
-
-      const [{ studentCount }] = await db
-        .select({ studentCount: count() })
-        .from(students)
-        .where(eq(students.groupId, id));
-
-      res.json({
-        group: {
-          id: updated.id,
-          name: updated.name,
-          gradeLevel: updated.gradeLevel,
-          academicYearId: updated.academicYearId,
-          academicYear: updated.academicYear,
-          studentCount: Number(studentCount ?? 0),
-          createdAt: updated.createdAt.toISOString(),
-          updatedAt: updated.updatedAt.toISOString(),
-        } satisfies GroupDto,
-      });
-    } catch (error) {
-      if (getPgErrorCode(error) === '23505') {
-        res.status(409).json({ error: 'A group with this name already exists in this academic year' });
-        return;
-      }
-      next(error);
-    }
-  },
-);
-
-groupsRouter.post(
-  '/:id/archive',
-  requirePermission('groups.archive', { legacyRoles: ['admin'] }),
-  requireRole('admin'),
-  validateRequest({ params: idParamSchema, body: archiveGroupSchema }),
-  async (req, res, next) => {
-    try {
-      const db = getDb();
-      const { id } = idParamSchema.parse(req.params);
-      const { expectedVersion } = archiveGroupSchema.parse(req.body);
-      const correlationId =
-        typeof req.headers['x-correlation-id'] === 'string'
-          ? req.headers['x-correlation-id']
-          : null;
-
-      const result = await archiveGroup(db, id, expectedVersion, {
-        actorUserId: req.authUser?.id ?? null,
-        correlationId,
-        source: 'api',
-      });
-      res.json(result);
-    } catch (error) {
-      if (error instanceof GroupNotFoundError) {
-        res.status(404).json({ error: error.message });
-        return;
-      }
-      if (error instanceof GroupVersionConflictError) {
-        res.status(409).json({ error: error.message, code: error.code });
-        return;
-      }
-      if (error instanceof GroupConflictError) {
-        res.status(409).json({ error: error.message, code: error.code });
-        return;
-      }
-      next(error);
-    }
-  },
-);
-
-groupsRouter.post(
-  '/:id/restore',
-  requirePermission('groups.restore', { legacyRoles: ['admin'] }),
-  requireRole('admin'),
-  validateRequest({ params: idParamSchema, body: restoreGroupSchema }),
-  async (req, res, next) => {
-    try {
-      const db = getDb();
-      const { id } = idParamSchema.parse(req.params);
-      const { expectedVersion } = restoreGroupSchema.parse(req.body);
-      const correlationId =
-        typeof req.headers['x-correlation-id'] === 'string'
-          ? req.headers['x-correlation-id']
-          : null;
-
-      const result = await restoreGroup(db, id, expectedVersion, {
-        actorUserId: req.authUser?.id ?? null,
-        correlationId,
-        source: 'api',
-      });
-      res.json(result);
-    } catch (error) {
-      if (error instanceof GroupNotFoundError) {
-        res.status(404).json({ error: error.message });
-        return;
-      }
-      if (error instanceof GroupVersionConflictError) {
-        res.status(409).json({ error: error.message, code: error.code });
-        return;
-      }
-      if (error instanceof GroupConflictError) {
-        res.status(409).json({ error: error.message, code: error.code });
-        return;
-      }
-      next(error);
-    }
-  },
-);
-
 
 /**
  * Comprehensive transactional Hard Delete for a group and all exclusively owned
@@ -647,14 +333,363 @@ export async function hardDeleteGroupInTransaction(
   });
 }
 
-groupsRouter.delete(
+export function createGroupsRouter(dbProvider: () => AppDatabase = getDb): Router {
+  const groupsRouter = Router();
+
+  groupsRouter.use(requireAuth);
+
+  groupsRouter.get(
+    '/',
+    requirePermission('groups.read', { legacyRoles: ['admin', 'teacher', 'student', 'parent'] }),
+    validateRequest({ query: listGroupsQuerySchema }),
+    async (req, res, next) => {
+      try {
+        const db = dbProvider();
+        const authUser = req.authUser!;
+        const parsed = listGroupsQuerySchema.parse(req.query);
+
+        const conditions: SQL[] = [];
+
+      if (authUser.role === 'teacher') {
+        const assignedGroupIds = await resolveTeacherAssignedGroupIds(db, authUser.id);
+        if (assignedGroupIds.length === 0) {
+          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
+          return;
+        }
+        conditions.push(inArray(groups.id, assignedGroupIds));
+      } else if (authUser.role === 'student') {
+        const studentGroupId = await getGroupIdForStudent(db, authUser.id);
+        if (!studentGroupId) {
+          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
+          return;
+        }
+        conditions.push(eq(groups.id, studentGroupId));
+      } else if (authUser.role === 'parent') {
+        const allowedGroupIds = await getAllowedGroupIdsForParent(db, authUser.id);
+        if (allowedGroupIds.length === 0) {
+          res.json({ items: [], total: 0, limit: parsed.limit, offset: parsed.offset });
+          return;
+        }
+        conditions.push(inArray(groups.id, allowedGroupIds));
+      }
+
+      if (parsed.academicYear) {
+        conditions.push(eq(groups.academicYear, parsed.academicYear));
+      }
+
+      const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+      const studentCountsSubquery = db
+        .select({
+          groupId: students.groupId,
+          studentCount: sql<number>`count(*)::int`.as('student_count'),
+        })
+        .from(students)
+        .where(sql`${students.groupId} is not null`)
+        .groupBy(students.groupId)
+        .as('sc');
+
+      const groupRows = await db
+        .select({
+          ...groupColumns,
+          studentCount: sql<number>`coalesce(${studentCountsSubquery.studentCount}, 0)::int`,
+          totalCount: sql<number>`count(*) over()::int`,
+        })
+        .from(groups)
+        .leftJoin(studentCountsSubquery, eq(studentCountsSubquery.groupId, groups.id))
+        .where(whereClause)
+        .orderBy(asc(groups.gradeLevel), asc(groups.name))
+        .limit(parsed.limit)
+        .offset(parsed.offset);
+
+      let total = Number(groupRows[0]?.totalCount ?? 0);
+      if (groupRows.length === 0 && parsed.offset > 0) {
+        const [totalRow] = await db.select({ total: count() }).from(groups).where(whereClause);
+        total = Number(totalRow?.total ?? 0);
+      }
+
+      const items: GroupDto[] = groupRows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        gradeLevel: row.gradeLevel,
+        academicYearId: row.academicYearId,
+        academicYear: row.academicYear,
+        studentCount: Number(row.studentCount ?? 0),
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      }));
+
+      res.json({
+        items,
+        total,
+        limit: parsed.limit,
+        offset: parsed.offset,
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+groupsRouter.post(
+  '/',
+  requirePermission('groups.create', { legacyRoles: ['admin'] }),
+  requireRole('admin'),
+  validateRequest({ body: createGroupSchema }),
+  async (req, res, next) => {
+    try {
+      const db = dbProvider();
+      const input = createGroupSchema.parse(req.body);
+
+      let resolvedYearName = input.academicYear;
+      if (input.academicYearId) {
+        const [yearRow] = await db
+          .select({ id: academicYears.id, name: academicYears.name })
+          .from(academicYears)
+          .where(eq(academicYears.id, input.academicYearId))
+          .limit(1);
+        if (!yearRow) {
+          res.status(400).json({ error: 'Selected academic year does not exist' });
+          return;
+        }
+        resolvedYearName = yearRow.name;
+      }
+
+      // Use explicit parameterized SQL INSERT so Drizzle does not emit unapplied
+      // Gate 3 columns (`version`, `deleted_at`) from `server/schema.ts`.
+      const insertedRows = await db.execute<{
+        id: string;
+        name: string;
+        grade_level: string;
+        academic_year_id: string | null;
+        academic_year: string;
+        created_at: Date | string;
+        updated_at: Date | string;
+      }>(sql`
+        INSERT INTO schoolhub.groups (name, grade_level, academic_year_id, academic_year)
+        VALUES (${input.name}, ${input.gradeLevel}, ${input.academicYearId ?? null}, ${resolvedYearName})
+        RETURNING id, name, grade_level, academic_year_id, academic_year, created_at, updated_at
+      `);
+      const created = insertedRows[0];
+      if (!created) {
+        throw new Error('Failed to create group');
+      }
+
+      const dto: GroupDto = {
+        id: created.id,
+        name: created.name,
+        gradeLevel: created.grade_level,
+        academicYearId: created.academic_year_id,
+        academicYear: created.academic_year,
+        studentCount: 0,
+        createdAt: new Date(created.created_at).toISOString(),
+        updatedAt: new Date(created.updated_at).toISOString(),
+      };
+
+      res.status(201).json({ group: dto });
+    } catch (error) {
+      if (getPgErrorCode(error) === '23505') {
+        res.status(409).json({ error: 'A group with this name already exists in this academic year' });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+groupsRouter.patch(
+  '/:id',
+  requirePermission('groups.update', { legacyRoles: ['admin'] }),
+  requireRole('admin'),
+  validateRequest({ params: idParamSchema, body: updateGroupSchema }),
+  async (req, res, next) => {
+    try {
+      const db = dbProvider();
+      const { id } = idParamSchema.parse(req.params);
+      const input = updateGroupSchema.parse(req.body);
+
+      const [[existing], yearRow] = await Promise.all([
+        db.select(groupColumns).from(groups).where(eq(groups.id, id)).limit(1),
+        input.academicYearId
+          ? db
+              .select({ id: academicYears.id, name: academicYears.name })
+              .from(academicYears)
+              .where(eq(academicYears.id, input.academicYearId))
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
+      ]);
+      if (!existing) {
+        res.status(404).json({ error: 'Group not found' });
+        return;
+      }
+
+      let nextAcademicYearId =
+        input.academicYearId !== undefined ? input.academicYearId : existing.academicYearId;
+      let nextAcademicYear = input.academicYear ?? existing.academicYear;
+
+      if (input.academicYearId) {
+        if (!yearRow) {
+          res.status(400).json({ error: 'Selected academic year does not exist' });
+          return;
+        }
+        nextAcademicYearId = yearRow.id;
+        nextAcademicYear = yearRow.name;
+      }
+
+      const [updated] = await db
+        .update(groups)
+        .set({
+          name: input.name ?? existing.name,
+          gradeLevel: input.gradeLevel ?? existing.gradeLevel,
+          academicYearId: nextAcademicYearId,
+          academicYear: nextAcademicYear,
+          updatedAt: new Date(),
+        })
+        .where(eq(groups.id, id))
+        .returning(groupColumns);
+
+      if (!updated) {
+        res.status(404).json({ error: 'Group not found' });
+        return;
+      }
+
+      const [{ studentCount }] = await db
+        .select({ studentCount: count() })
+        .from(students)
+        .where(eq(students.groupId, id));
+
+      res.json({
+        group: {
+          id: updated.id,
+          name: updated.name,
+          gradeLevel: updated.gradeLevel,
+          academicYearId: updated.academicYearId,
+          academicYear: updated.academicYear,
+          studentCount: Number(studentCount ?? 0),
+          createdAt: updated.createdAt.toISOString(),
+          updatedAt: updated.updatedAt.toISOString(),
+        } satisfies GroupDto,
+      });
+    } catch (error) {
+      if (getPgErrorCode(error) === '23505') {
+        res.status(409).json({ error: 'A group with this name already exists in this academic year' });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+groupsRouter.post(
+  '/:id/archive',
+  requirePermission('groups.archive', { legacyRoles: ['admin'] }),
+  requireRole('admin'),
+  validateRequest({ params: idParamSchema, body: archiveGroupSchema }),
+  async (req, res, next) => {
+    try {
+      if (!isGroupLifecycleSchemaReady()) {
+        res.status(503).json({
+          error: 'Group archive is temporarily unavailable until database lifecycle updates are applied.',
+          code: 'GROUP_LIFECYCLE_SCHEMA_NOT_READY',
+        });
+        return;
+      }
+
+      const db = dbProvider();
+      const { id } = idParamSchema.parse(req.params);
+      const { expectedVersion } = archiveGroupSchema.parse(req.body);
+      const correlationId =
+        typeof req.headers['x-correlation-id'] === 'string'
+          ? req.headers['x-correlation-id']
+          : null;
+
+      const result = await archiveGroup(db, id, expectedVersion, {
+        actorUserId: req.authUser?.id ?? null,
+        correlationId,
+        source: 'api',
+      });
+      res.json(result);
+    } catch (error) {
+      if (error instanceof GroupNotFoundError) {
+        res.status(404).json({ error: error.message });
+        return;
+      }
+      if (error instanceof GroupVersionConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof GroupConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+groupsRouter.post(
+  '/:id/restore',
+  requirePermission('groups.restore', { legacyRoles: ['admin'] }),
+  requireRole('admin'),
+  validateRequest({ params: idParamSchema, body: restoreGroupSchema }),
+  async (req, res, next) => {
+    try {
+      if (!isGroupLifecycleSchemaReady()) {
+        res.status(503).json({
+          error: 'Group restore is temporarily unavailable until database lifecycle updates are applied.',
+          code: 'GROUP_LIFECYCLE_SCHEMA_NOT_READY',
+        });
+        return;
+      }
+
+      const db = dbProvider();
+      const { id } = idParamSchema.parse(req.params);
+      const { expectedVersion } = restoreGroupSchema.parse(req.body);
+      const correlationId =
+        typeof req.headers['x-correlation-id'] === 'string'
+          ? req.headers['x-correlation-id']
+          : null;
+
+      const result = await restoreGroup(db, id, expectedVersion, {
+        actorUserId: req.authUser?.id ?? null,
+        correlationId,
+        source: 'api',
+      });
+      res.json(result);
+    } catch (error) {
+      if (error instanceof GroupNotFoundError) {
+        res.status(404).json({ error: error.message });
+        return;
+      }
+      if (error instanceof GroupVersionConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof GroupConflictError) {
+        res.status(409).json({ error: error.message, code: error.code });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+  groupsRouter.delete(
   '/:id',
   requirePermission('groups.archive', { legacyRoles: ['admin'] }),
   requireRole('admin'),
   validateRequest({ params: idParamSchema }),
   async (req, res, next) => {
     try {
-      const db = getDb();
+      if (!isGroupLifecycleSchemaReady()) {
+        res.status(503).json({
+          error: 'Group deletion is temporarily unavailable until database lifecycle updates are applied.',
+          code: 'GROUP_LIFECYCLE_SCHEMA_NOT_READY',
+        });
+        return;
+      }
+
+      const db = dbProvider();
       const { id } = idParamSchema.parse(req.params);
       const correlationId =
         typeof req.headers['x-correlation-id'] === 'string'
@@ -688,7 +723,7 @@ groupsRouter.get(
   validateRequest({ params: idParamSchema }),
   async (req, res, next) => {
     try {
-      const db = getDb();
+      const db = dbProvider();
       const authUser = req.authUser!;
       const { id } = idParamSchema.parse(req.params);
 
@@ -704,7 +739,7 @@ groupsRouter.get(
       const [group] = await db
         .select({ id: groups.id, name: groups.name })
         .from(groups)
-        .where(and(eq(groups.id, id), isNull(groups.deletedAt)))
+        .where(eq(groups.id, id))
         .limit(1);
 
       if (!group) {
@@ -779,7 +814,7 @@ groupsRouter.put(
   validateRequest({ params: idParamSchema, body: assignGroupStudentsSchema }),
   async (req, res, next) => {
     try {
-      const db = getDb();
+      const db = dbProvider();
       const { id } = idParamSchema.parse(req.params);
       const { studentIds } = assignGroupStudentsSchema.parse(req.body);
       const uniqueIds = Array.from(new Set(studentIds));
@@ -827,4 +862,9 @@ groupsRouter.put(
       next(error);
     }
   },
-);
+  );
+
+  return groupsRouter;
+}
+
+export const groupsRouter = createGroupsRouter();

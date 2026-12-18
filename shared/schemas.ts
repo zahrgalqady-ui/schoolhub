@@ -1085,4 +1085,218 @@ export interface AdminUserDto extends AuthUser {
   studentProfile?: StudentAccountProfileDto | null;
 }
 
+// --- EduPage Modules Schemas & DTOs ---
+
+export interface EduPageLivePeriodSlotDto {
+  periodId: string;
+  orderIndex: number;
+  label: string;
+  labelAr: string | null;
+  startTime: string;
+  endTime: string;
+  isBreak: boolean;
+  entry: {
+    id: string;
+    subjectName: string;
+    subjectNameAr: string | null;
+    subjectColor: string;
+    groupName: string;
+    teacherName: string;
+    roomName: string;
+  } | null;
+}
+
+export interface EduPageLiveBarResponseDto {
+  academicYearName: string | null;
+  academicYears: Array<{ id: string; name: string; isCurrent: boolean }>;
+  todayDay: WeekDay;
+  slots: EduPageLivePeriodSlotDto[];
+  unpaidInvoicesCount: number;
+  latestUnpaidInvoice: {
+    id: string;
+    invoiceNumber: string;
+    title: string;
+    titleAr: string | null;
+    amountCents: number;
+    currency: string;
+  } | null;
+  setupStatus: {
+    groupsCount: number;
+    subjectsCount: number;
+    studentsCount: number;
+    periodsCount: number;
+    needsSetup: boolean;
+  };
+}
+
+export const SUBSTITUTION_STATUSES = ['pending', 'confirmed', 'cancelled'] as const;
+export type SubstitutionStatus = (typeof SUBSTITUTION_STATUSES)[number];
+
+export const createSubstitutionSchema = z
+  .object({
+    substitutionDate: isoCalendarDateSchema,
+    periodId: uuidSchema,
+    groupId: uuidSchema,
+    subjectId: uuidSchema,
+    absentTeacherId: uuidSchema,
+    substituteTeacherId: uuidSchema,
+    roomId: uuidSchema.nullable().optional(),
+    reason: z.string().trim().max(255).nullable().optional(),
+    status: z.enum(SUBSTITUTION_STATUSES).default('confirmed'),
+  })
+  .refine((v) => v.absentTeacherId !== v.substituteTeacherId, {
+    message: 'Substitute teacher must differ from absent teacher',
+    path: ['substituteTeacherId'],
+  });
+export type CreateSubstitutionInput = z.infer<typeof createSubstitutionSchema>;
+
+export const updateSubstitutionStatusSchema = z.object({
+  status: z.enum(SUBSTITUTION_STATUSES),
+});
+
+export interface TeacherSubstitutionDto {
+  id: string;
+  substitutionDate: string;
+  periodId: string;
+  periodLabel: string;
+  periodLabelAr: string | null;
+  startTime: string;
+  endTime: string;
+  groupId: string;
+  groupName: string;
+  subjectId: string;
+  subjectName: string;
+  subjectNameAr: string | null;
+  absentTeacherId: string;
+  absentTeacherName: string;
+  substituteTeacherId: string;
+  substituteTeacherName: string;
+  roomId: string | null;
+  roomName: string | null;
+  reason: string | null;
+  status: SubstitutionStatus;
+  createdAt: string;
+}
+
+export const upsertStudentGradeSchema = z.object({
+  studentId: uuidSchema,
+  subjectId: uuidSchema,
+  term: z.string().trim().min(1).max(40).default('Term 1'),
+  courseworkScore: z.coerce.number().int().min(0).max(20),
+  midtermScore: z.coerce.number().int().min(0).max(30),
+  oralLabScore: z.coerce.number().int().min(0).max(10),
+  finalScore: z.coerce.number().int().min(0).max(40).default(0),
+  remarks: z.string().trim().max(300).nullable().optional(),
+});
+export type UpsertStudentGradeInput = z.infer<typeof upsertStudentGradeSchema>;
+
+export interface StudentGradeDto {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentCode: string;
+  groupName: string | null;
+  subjectId: string;
+  subjectName: string;
+  subjectNameAr: string | null;
+  term: string;
+  courseworkScore: number;
+  midtermScore: number;
+  oralLabScore: number;
+  finalScore: number;
+  totalScore: number;
+  remarks: string | null;
+  updatedAt: string;
+}
+
+export const INVOICE_STATUSES = ['unpaid', 'paid', 'overdue', 'cancelled'] as const;
+export type InvoiceStatus = (typeof INVOICE_STATUSES)[number];
+
+export const createSchoolInvoiceSchema = z.object({
+  invoiceNumber: z.string().trim().min(2).max(64),
+  studentId: uuidSchema.nullable().optional(),
+  title: z.string().trim().min(2).max(200),
+  titleAr: z.string().trim().max(200).nullable().optional(),
+  amountCents: z.coerce.number().int().min(0).max(100_000_000),
+  currency: z.string().trim().min(2).max(8).default('AED'),
+  dueDate: isoCalendarDateSchema,
+});
+export type CreateSchoolInvoiceInput = z.infer<typeof createSchoolInvoiceSchema>;
+
+export const updateInvoiceStatusSchema = z.object({
+  status: z.enum(INVOICE_STATUSES),
+});
+
+export interface SchoolInvoiceDto {
+  id: string;
+  invoiceNumber: string;
+  studentId: string | null;
+  studentName: string | null;
+  title: string;
+  titleAr: string | null;
+  amountCents: number;
+  currency: string;
+  dueDate: string;
+  status: InvoiceStatus;
+  paidAt: string | null;
+  createdAt: string;
+}
+
+export const createCanteenItemSchema = z.object({
+  name: z.string().trim().min(2).max(160),
+  nameAr: z.string().trim().max(160).nullable().optional(),
+  description: z.string().trim().max(300).nullable().optional(),
+  descriptionAr: z.string().trim().max(300).nullable().optional(),
+  calories: z.coerce.number().int().min(0).max(5000).nullable().optional(),
+  priceCents: z.coerce.number().int().min(0).max(1_000_000),
+  currency: z.string().trim().min(2).max(8).default('AED'),
+  isDailySpecial: z.boolean().default(false),
+  isAvailable: z.boolean().default(true),
+});
+export type CreateCanteenItemInput = z.infer<typeof createCanteenItemSchema>;
+
+export interface CanteenItemDto {
+  id: string;
+  name: string;
+  nameAr: string | null;
+  description: string | null;
+  descriptionAr: string | null;
+  calories: number | null;
+  priceCents: number;
+  currency: string;
+  isDailySpecial: boolean;
+  isAvailable: boolean;
+  createdAt: string;
+}
+
+export const PICKUP_STATUSES = ['waiting', 'arrived', 'ready', 'picked_up'] as const;
+export type PickupStatus = (typeof PICKUP_STATUSES)[number];
+
+export const createStudentPickupSchema = z.object({
+  studentId: uuidSchema,
+  pickupDate: isoCalendarDateSchema,
+  guardianName: z.string().trim().min(2).max(150),
+  gateName: z.string().trim().min(2).max(100),
+  status: z.enum(PICKUP_STATUSES).default('waiting'),
+});
+export type CreateStudentPickupInput = z.infer<typeof createStudentPickupSchema>;
+
+export const updatePickupStatusSchema = z.object({
+  status: z.enum(PICKUP_STATUSES),
+});
+
+export interface StudentPickupDto {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentCode: string;
+  groupName: string | null;
+  pickupDate: string;
+  guardianName: string;
+  gateName: string;
+  status: PickupStatus;
+  updatedAt: string;
+}
+
+
 

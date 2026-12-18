@@ -201,7 +201,7 @@ export function createStudentsRouter(dbProvider: () => AppDatabase = getDb): Rou
           })
           .from(students)
           .innerJoin(users, eq(students.userId, users.id))
-          .leftJoin(groups, and(eq(students.groupId, groups.id), isNull(groups.deletedAt)))
+          .leftJoin(groups, eq(students.groupId, groups.id))
           .where(
             and(
               eq(students.userId, authUser.id),
@@ -229,7 +229,7 @@ export function createStudentsRouter(dbProvider: () => AppDatabase = getDb): Rou
           .from(parentStudents)
           .innerJoin(students, eq(parentStudents.studentId, students.id))
           .innerJoin(users, eq(students.userId, users.id))
-          .leftJoin(groups, and(eq(students.groupId, groups.id), isNull(groups.deletedAt)))
+          .leftJoin(groups, eq(students.groupId, groups.id))
           .where(
             and(eq(parentStudents.parentUserId, authUser.id), eq(parentStudents.studentId, id)),
           )
@@ -263,7 +263,7 @@ export function createStudentsRouter(dbProvider: () => AppDatabase = getDb): Rou
           })
           .from(students)
           .innerJoin(users, eq(students.userId, users.id))
-          .leftJoin(groups, and(eq(students.groupId, groups.id), isNull(groups.deletedAt)))
+          .leftJoin(groups, eq(students.groupId, groups.id))
           .where(and(eq(students.id, id), inArray(students.groupId, assignedGroupIds)))
           .limit(1);
 
@@ -287,7 +287,7 @@ export function createStudentsRouter(dbProvider: () => AppDatabase = getDb): Rou
           })
           .from(students)
           .innerJoin(users, eq(students.userId, users.id))
-          .leftJoin(groups, and(eq(students.groupId, groups.id), isNull(groups.deletedAt)))
+          .leftJoin(groups, eq(students.groupId, groups.id))
           .where(eq(students.id, id))
           .limit(1);
 

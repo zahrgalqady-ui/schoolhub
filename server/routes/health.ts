@@ -4,7 +4,6 @@ import { z } from 'zod';
 import {
   ensureBaseRoles,
   ensureInitialAdminFromEnv,
-  ensureSchemaApplied,
   formatDbError,
   getDb,
   getLastStartupDbReason,
@@ -256,7 +255,7 @@ export function createHealthRouter(deps?: HealthRouterDeps): Router {
 
       try {
         await getDb().execute(sql`SELECT 1`);
-        await ensureSchemaApplied();
+        // R0-A: Never execute DDL/schema migrations during HTTP reconnect handlers.
         await ensureBaseRoles();
         await ensureInitialAdminFromEnv();
         setLastStartupDbReason(null);

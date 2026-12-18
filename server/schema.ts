@@ -643,3 +643,127 @@ export const accountSettingsAuditLogs = schoolhubSchema.table(
   ],
 );
 
+export const teacherSubstitutions = schoolhubSchema.table(
+  'teacher_substitutions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    substitutionDate: varchar('substitution_date', { length: 20 }).notNull(),
+    periodId: uuid('period_id')
+      .notNull()
+      .references(() => periods.id, { onDelete: 'cascade' }),
+    groupId: uuid('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'restrict' }),
+    absentTeacherId: uuid('absent_teacher_id')
+      .notNull()
+      .references(() => teachers.id, { onDelete: 'restrict' }),
+    substituteTeacherId: uuid('substitute_teacher_id')
+      .notNull()
+      .references(() => teachers.id, { onDelete: 'restrict' }),
+    roomId: uuid('room_id').references(() => rooms.id, { onDelete: 'set null' }),
+    reason: varchar('reason', { length: 255 }),
+    status: varchar('status', { length: 24 }).default('confirmed').notNull(),
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('teacher_substitutions_date_idx').on(table.substitutionDate),
+    index('teacher_substitutions_group_idx').on(table.groupId),
+    index('teacher_substitutions_absent_idx').on(table.absentTeacherId),
+    index('teacher_substitutions_sub_idx').on(table.substituteTeacherId),
+  ],
+);
+
+export const studentGrades = schoolhubSchema.table(
+  'student_grades',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'restrict' }),
+    academicYearId: uuid('academic_year_id').references(() => academicYears.id, {
+      onDelete: 'set null',
+    }),
+    term: varchar('term', { length: 40 }).default('Term 1').notNull(),
+    courseworkScore: integer('coursework_score').default(0).notNull(),
+    midtermScore: integer('midterm_score').default(0).notNull(),
+    oralLabScore: integer('oral_lab_score').default(0).notNull(),
+    finalScore: integer('final_score').default(0).notNull(),
+    remarks: varchar('remarks', { length: 300 }),
+    gradedBy: uuid('graded_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('student_grades_unique_idx').on(table.studentId, table.subjectId, table.term),
+    index('student_grades_student_idx').on(table.studentId),
+    index('student_grades_subject_idx').on(table.subjectId),
+  ],
+);
+
+export const schoolInvoices = schoolhubSchema.table(
+  'school_invoices',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    invoiceNumber: varchar('invoice_number', { length: 64 }).notNull().unique(),
+    studentId: uuid('student_id').references(() => students.id, { onDelete: 'set null' }),
+    title: varchar('title', { length: 200 }).notNull(),
+    titleAr: varchar('title_ar', { length: 200 }),
+    amountCents: integer('amount_cents').notNull(),
+    currency: varchar('currency', { length: 8 }).default('AED').notNull(),
+    dueDate: varchar('due_date', { length: 20 }).notNull(),
+    status: varchar('status', { length: 24 }).default('unpaid').notNull(),
+    paidAt: timestamp('paid_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('school_invoices_student_idx').on(table.studentId),
+    index('school_invoices_status_idx').on(table.status),
+  ],
+);
+
+export const canteenItems = schoolhubSchema.table(
+  'canteen_items',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: varchar('name', { length: 160 }).notNull(),
+    nameAr: varchar('name_ar', { length: 160 }),
+    description: varchar('description', { length: 300 }),
+    descriptionAr: varchar('description_ar', { length: 300 }),
+    calories: integer('calories'),
+    priceCents: integer('price_cents').notNull(),
+    currency: varchar('currency', { length: 8 }).default('AED').notNull(),
+    isDailySpecial: boolean('is_daily_special').default(false).notNull(),
+    isAvailable: boolean('is_available').default(true).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [index('canteen_items_available_idx').on(table.isAvailable)],
+);
+
+export const studentPickups = schoolhubSchema.table(
+  'student_pickups',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'cascade' }),
+    pickupDate: varchar('pickup_date', { length: 20 }).notNull(),
+    guardianName: varchar('guardian_name', { length: 150 }).notNull(),
+    gateName: varchar('gate_name', { length: 100 }).notNull(),
+    status: varchar('status', { length: 24 }).default('waiting').notNull(),
+    updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('student_pickups_date_idx').on(table.pickupDate),
+    index('student_pickups_student_idx').on(table.studentId),
+  ],
+);
+

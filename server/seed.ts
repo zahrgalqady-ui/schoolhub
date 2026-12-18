@@ -1,17 +1,20 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import bcrypt from 'bcryptjs';
-import { and, eq, or } from 'drizzle-orm';
+import { and, eq, or, sql } from 'drizzle-orm';
 import {
   ensureBaseRoles,
-  ensureSchemaApplied,
   getDb,
   getRawSqlClient,
-  isDatabaseConfigured,
+  isDbDetached,
+  type AppDatabase,
 } from './db.ts';
 import { env } from './env.ts';
 import {
   academicYears,
   announcements,
   attendance,
+  canteenItems,
   groups,
   lessonFiles,
   lessons,
@@ -21,27 +24,204 @@ import {
   periods,
   roles,
   rooms,
+  schoolInvoices,
+  studentGrades,
+  studentPickups,
   students,
   subjects,
   teachers,
+  teacherSubstitutions,
   teacherSubjects,
   timetableEntries,
   users,
 } from './schema.ts';
 
-async function seed(): Promise<void> {
-  console.info('[SchoolHub Seed] Starting database seeding...');
+export const MIN_SEED_PASSWORD_LENGTH = 8;
 
-  if (!isDatabaseConfigured()) {
-    console.error('[SchoolHub Seed] DATABASE_URL is not configured or reachable.');
-    process.exit(1);
+export interface SeedPolicyInput {
+  nodeEnv: string;
+  hasDatabaseUrl: boolean;
+  dbDetached: boolean;
+  allowDevSeed: string | undefined;
+}
+
+export type SeedDenyReason =
+  | 'PRODUCTION_SEED_FORBIDDEN'
+  | 'NON_DEVELOPMENT_ENVIRONMENT'
+  | 'EXPLICIT_SEED_FLAG_REQUIRED'
+  | 'DATABASE_NOT_CONFIGURED'
+  | 'INVALID_SEED_ADMIN_PASSWORD'
+  | 'INVALID_SEED_DEMO_PASSWORD';
+
+export type SeedPolicyResult =
+  | {
+      allowed: true;
+      reason: 'ALLOWED';
+      message: string;
+    }
+  | {
+      allowed: false;
+      reason: Exclude<SeedDenyReason, 'INVALID_SEED_ADMIN_PASSWORD' | 'INVALID_SEED_DEMO_PASSWORD'>;
+      message: string;
+    };
+
+export class SeedPolicyError extends Error {
+  readonly reason: SeedDenyReason;
+
+  constructor(reason: SeedDenyReason, message: string) {
+    super(message);
+    this.name = 'SeedPolicyError';
+    this.reason = reason;
+  }
+}
+
+export function evaluateSeedExecutionPolicy(input: SeedPolicyInput): SeedPolicyResult {
+  if (input.nodeEnv === 'production') {
+    return {
+      allowed: false,
+      reason: 'PRODUCTION_SEED_FORBIDDEN',
+      message: 'Database seeding is forbidden in production.',
+    };
   }
 
-  const db = getDb();
+  if (input.nodeEnv !== 'development') {
+    return {
+      allowed: false,
+      reason: 'NON_DEVELOPMENT_ENVIRONMENT',
+      message: `Database seeding is forbidden when NODE_ENV="${input.nodeEnv}".`,
+    };
+  }
 
-  // 1. Ensure schema and base roles
-  await ensureSchemaApplied();
-  await ensureBaseRoles();
+  if (String(input.allowDevSeed ?? '').trim().toLowerCase() !== 'true') {
+    return {
+      allowed: false,
+      reason: 'EXPLICIT_SEED_FLAG_REQUIRED',
+      message: 'Development database seeding requires ALLOW_DEV_SEED=true.',
+    };
+  }
+
+  if (!input.hasDatabaseUrl || input.dbDetached) {
+    return {
+      allowed: false,
+      reason: 'DATABASE_NOT_CONFIGURED',
+      message: 'DATABASE_URL is not configured or database connection is detached.',
+    };
+  }
+
+  return {
+    allowed: true,
+    reason: 'ALLOWED',
+    message: 'Development database seeding explicitly authorized.',
+  };
+}
+
+export function validateSeedPassword(
+  rawPassword: string | undefined,
+  kind: 'admin' | 'demo',
+): string {
+  const trimmed = (rawPassword ?? '').trim();
+  const reason: SeedDenyReason =
+    kind === 'admin' ? 'INVALID_SEED_ADMIN_PASSWORD' : 'INVALID_SEED_DEMO_PASSWORD';
+  const envVarName = kind === 'admin' ? 'ADMIN_PASSWORD' : 'SEED_DEMO_PASSWORD';
+
+  if (!trimmed) {
+    throw new SeedPolicyError(
+      reason,
+      `${envVarName} is required for seeding (hardcoded or fallback passwords are forbidden).`,
+    );
+  }
+
+  if (trimmed.length < MIN_SEED_PASSWORD_LENGTH || trimmed.length > 128) {
+    throw new SeedPolicyError(
+      reason,
+      `${envVarName} must be between ${MIN_SEED_PASSWORD_LENGTH} and 128 characters.`,
+    );
+  }
+
+  return trimmed;
+}
+
+export interface SeedAdminDeps {
+  findExistingAdmin: () => Promise<{ id: string } | null>;
+  insertAdmin: (values: {
+    roleId: string;
+    username: string;
+    email: string;
+    passwordHash: string;
+    fullName: string;
+    preferredLang: 'en' | 'ar';
+    isActive: boolean;
+  }) => Promise<{ id: string }>;
+  adminRoleId: string;
+  adminUsername: string;
+  adminEmail: string;
+  adminPassword: string | undefined;
+}
+
+export async function ensureSeedAdmin(deps: SeedAdminDeps): Promise<{
+  id: string;
+  created: boolean;
+}> {
+  const existingAdmin = await deps.findExistingAdmin();
+  if (existingAdmin) {
+    // R0-B: Preserve existing admin untouched (never overwrite passwordHash, isActive, role, or profile).
+    return { id: existingAdmin.id, created: false };
+  }
+
+  const validAdminPassword = validateSeedPassword(deps.adminPassword, 'admin');
+  const adminPasswordHash = await bcrypt.hash(validAdminPassword, 12);
+
+  const inserted = await deps.insertAdmin({
+    roleId: deps.adminRoleId,
+    username: deps.adminUsername,
+    email: deps.adminEmail,
+    passwordHash: adminPasswordHash,
+    fullName: 'School Administrator',
+    preferredLang: 'en',
+    isActive: true,
+  });
+
+  return { id: inserted.id, created: true };
+}
+
+export interface SeedExecutionOptions {
+  nodeEnv?: string;
+  hasDatabaseUrl?: boolean;
+  dbDetached?: boolean;
+  allowDevSeed?: string | undefined;
+  adminPassword?: string | undefined;
+  demoPassword?: string | undefined;
+  adminUsername?: string;
+  adminEmail?: string;
+  dbProvider?: () => AppDatabase;
+  ensureRoles?: () => Promise<void>;
+}
+
+export async function seed(options?: SeedExecutionOptions): Promise<void> {
+  const nodeEnv = options?.nodeEnv ?? env.nodeEnv;
+  const hasDatabaseUrl = options?.hasDatabaseUrl ?? Boolean(env.databaseUrl);
+  const effectiveDetached = options?.dbDetached ?? isDbDetached();
+  const allowDevSeed =
+    options && 'allowDevSeed' in options ? options.allowDevSeed : process.env.ALLOW_DEV_SEED;
+
+  const policy = evaluateSeedExecutionPolicy({
+    nodeEnv,
+    hasDatabaseUrl,
+    dbDetached: effectiveDetached,
+    allowDevSeed,
+  });
+
+  if (!policy.allowed) {
+    throw new SeedPolicyError(policy.reason, policy.message);
+  }
+
+  console.info('[SchoolHub Seed] Starting explicitly authorized development database seeding...');
+
+  const db = (options?.dbProvider ?? getDb)();
+  const ensureRolesFn = options?.ensureRoles ?? ensureBaseRoles;
+
+  // 1. Ensure base roles only (never automatically apply DDL migrations during seed).
+  await ensureRolesFn();
 
   const roleRows = await db.select().from(roles);
   const roleMap = new Map(roleRows.map((r) => [r.name, r.id]));
@@ -50,43 +230,51 @@ async function seed(): Promise<void> {
   const studentRoleId = roleMap.get('student')!;
   const parentRoleId = roleMap.get('parent')!;
 
-  const sharedPasswordHash = await bcrypt.hash('SchoolHub2026!', 10);
+  const adminEmail = options?.adminEmail ?? env.adminEmail;
+  const adminUsername = options?.adminUsername ?? env.adminUsername;
+  const adminPassword =
+    options && 'adminPassword' in options ? options.adminPassword : env.adminPassword;
+  const demoPassword =
+    options && 'demoPassword' in options ? options.demoPassword : process.env.SEED_DEMO_PASSWORD;
 
-  // 2. Initial Admin
-  const adminEmail = env.adminEmail || 'admin@schoolhub.edu';
-  const adminUsername = env.adminUsername || 'admin';
-  const adminPasswordHash = env.adminPassword
-    ? await bcrypt.hash(env.adminPassword, 12)
-    : sharedPasswordHash;
+  // 2. Initial Admin (create only if absent; never modify existing admin credentials/state)
+  const adminResult = await ensureSeedAdmin({
+    adminRoleId,
+    adminUsername,
+    adminEmail,
+    adminPassword,
+    findExistingAdmin: async () => {
+      const [existing] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(
+          or(
+            eq(users.roleId, adminRoleId),
+            eq(users.username, adminUsername),
+            eq(users.email, adminEmail),
+          ),
+        )
+        .limit(1);
+      return existing ?? null;
+    },
+    insertAdmin: async (values) => {
+      const [inserted] = await db
+        .insert(users)
+        .values(values)
+        .returning({ id: users.id });
+      return inserted;
+    },
+  });
 
-  let [adminUser] = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(eq(users.username, adminUsername))
-    .limit(1);
-
-  if (!adminUser) {
-    const [insertedAdmin] = await db
-      .insert(users)
-      .values({
-        roleId: adminRoleId,
-        username: adminUsername,
-        email: adminEmail,
-        passwordHash: adminPasswordHash,
-        fullName: 'School Administrator',
-        preferredLang: 'en',
-        isActive: true,
-      })
-      .returning({ id: users.id });
-    adminUser = insertedAdmin;
+  const adminUser = { id: adminResult.id };
+  if (adminResult.created) {
     console.info(`[SchoolHub Seed] Created administrator (${adminUsername} / ${adminEmail})`);
   } else {
-    await db
-      .update(users)
-      .set({ passwordHash: adminPasswordHash, isActive: true })
-      .where(eq(users.id, adminUser.id));
-    console.info(`[SchoolHub Seed] Synchronized administrator (${adminUsername}) credentials.`);
+    console.info(`[SchoolHub Seed] Existing administrator (${adminUsername}) preserved untouched.`);
   }
+
+  const validDemoPassword = validateSeedPassword(demoPassword, 'demo');
+  const sharedPasswordHash = await bcrypt.hash(validDemoPassword, 10);
 
   // 3. Academic Year (2026-2027)
   let [currentYear] = await db
@@ -175,10 +363,18 @@ async function seed(): Promise<void> {
       .where(and(eq(groups.name, g.name), eq(groups.academicYear, g.academicYear)))
       .limit(1);
     if (existing.length === 0) {
-      await db.insert(groups).values(g);
+      await db.execute(sql`
+        INSERT INTO schoolhub.groups (name, grade_level, academic_year_id, academic_year)
+        VALUES (${g.name}, ${g.gradeLevel}, ${g.academicYearId}, ${g.academicYear})
+      `);
     }
   }
-  const groupRows = await db.select().from(groups);
+  const groupRows = await db
+    .select({
+      id: groups.id,
+      name: groups.name,
+    })
+    .from(groups);
   const groupMap = new Map(groupRows.map((g) => [g.name, g.id]));
   console.info(`[SchoolHub Seed] Verified ${groupRows.length} student groups.`);
 
@@ -595,6 +791,159 @@ async function seed(): Promise<void> {
     }
   }
 
+  // 14. EduPage Modules Initial Records (idempotent)
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const stu1001 = studentIdMap.get('STU-1001');
+  const stu1002 = studentIdMap.get('STU-1002');
+
+  const existingSubs = await db.select({ id: teacherSubstitutions.id }).from(teacherSubstitutions).limit(1);
+  if (existingSubs.length === 0) {
+    await db.insert(teacherSubstitutions).values([
+      {
+        substitutionDate: todayIso,
+        periodId: p2,
+        groupId: g10A,
+        subjectId: subPhys,
+        absentTeacherId: tOmar,
+        substituteTeacherId: tLayla,
+        roomId: rSci,
+        reason: 'Science conference',
+        status: 'confirmed',
+        createdBy: adminUser.id,
+      },
+      {
+        substitutionDate: todayIso,
+        periodId: p4,
+        groupId: g10B,
+        subjectId: subEng,
+        absentTeacherId: tSarah,
+        substituteTeacherId: tTariq,
+        roomId: r102,
+        reason: 'Training workshop',
+        status: 'confirmed',
+        createdBy: adminUser.id,
+      },
+    ]);
+  }
+
+  if (stu1001) {
+    const existingGrades = await db.select({ id: studentGrades.id }).from(studentGrades).limit(1);
+    if (existingGrades.length === 0) {
+      await db.insert(studentGrades).values([
+        {
+          studentId: stu1001,
+          subjectId: subMath,
+          academicYearId: currentYear.id,
+          term: 'Term 1',
+          courseworkScore: 18,
+          midtermScore: 28,
+          oralLabScore: 10,
+          finalScore: 37,
+          remarks: 'Excellent problem solving',
+          gradedBy: adminUser.id,
+        },
+        {
+          studentId: stu1001,
+          subjectId: subPhys,
+          academicYearId: currentYear.id,
+          term: 'Term 1',
+          courseworkScore: 17,
+          midtermScore: 27,
+          oralLabScore: 9,
+          finalScore: 36,
+          remarks: 'Strong lab participation',
+          gradedBy: adminUser.id,
+        },
+      ]);
+    }
+  }
+
+  const existingInvoices = await db.select({ id: schoolInvoices.id }).from(schoolInvoices).limit(1);
+  if (existingInvoices.length === 0) {
+    await db.insert(schoolInvoices).values([
+      {
+        invoiceNumber: '04-26-007191',
+        studentId: stu1001 ?? null,
+        title: 'Term 2 Tuition Fees 2026/2027',
+        titleAr: 'رسوم الفصل الدراسي الثاني 2026/2027',
+        amountCents: 345000,
+        currency: 'AED',
+        dueDate: '2026-12-30',
+        status: 'unpaid',
+      },
+      {
+        invoiceNumber: '03-26-005122',
+        studentId: stu1001 ?? null,
+        title: 'Textbooks & Uniform Fee',
+        titleAr: 'رسوم الكتب والزي المدرسي',
+        amountCents: 85000,
+        currency: 'AED',
+        dueDate: '2026-10-15',
+        status: 'paid',
+        paidAt: new Date(),
+      },
+    ]);
+  }
+
+  const existingCanteen = await db.select({ id: canteenItems.id }).from(canteenItems).limit(1);
+  if (existingCanteen.length === 0) {
+    await db.insert(canteenItems).values([
+      {
+        name: 'Grilled Chicken Breast with Basmati Rice',
+        nameAr: 'صدر دجاج مشوي مع أرز بسمتي وسلطة خضراء',
+        description: 'Balanced healthy school lunch with fresh juice',
+        descriptionAr: 'وجبة غداء صحية متوازنة مع عصير طازج',
+        calories: 540,
+        priceCents: 2200,
+        currency: 'AED',
+        isDailySpecial: true,
+        isAvailable: true,
+      },
+      {
+        name: 'Grilled Halloumi Sandwich',
+        nameAr: 'سندويش جبنة حلومي مشوية',
+        calories: 280,
+        priceCents: 1200,
+        currency: 'AED',
+        isDailySpecial: false,
+        isAvailable: true,
+      },
+      {
+        name: 'Fresh Seasonal Fruit Bowl',
+        nameAr: 'طبق فواكه موسمية طازجة',
+        calories: 110,
+        priceCents: 800,
+        currency: 'AED',
+        isDailySpecial: false,
+        isAvailable: true,
+      },
+    ]);
+  }
+
+  if (stu1001 && stu1002) {
+    const existingPickups = await db.select({ id: studentPickups.id }).from(studentPickups).limit(1);
+    if (existingPickups.length === 0) {
+      await db.insert(studentPickups).values([
+        {
+          studentId: stu1001,
+          pickupDate: todayIso,
+          guardianName: 'Kareem Youssef (Parent)',
+          gateName: 'Gate 2 - Main Gate',
+          status: 'ready',
+          updatedBy: adminUser.id,
+        },
+        {
+          studentId: stu1002,
+          pickupDate: todayIso,
+          guardianName: 'Salma Al-Qahtani (Parent)',
+          gateName: 'Gate 4 - Bus Area',
+          status: 'arrived',
+          updatedBy: adminUser.id,
+        },
+      ]);
+    }
+  }
+
   console.info('[SchoolHub Seed] Seeding completed successfully.');
 }
 
@@ -616,4 +965,14 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+function isDirectEntrypoint(): boolean {
+  const entryArg = process.argv[1];
+  if (!entryArg) {
+    return false;
+  }
+  return import.meta.url === pathToFileURL(path.resolve(entryArg)).href;
+}
+
+if (isDirectEntrypoint()) {
+  void main();
+}

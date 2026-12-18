@@ -1,5 +1,5 @@
 import bcrypt from 'bcryptjs';
-import { and, asc, count, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 import {
@@ -82,7 +82,7 @@ async function fetchLinkedChildrenForParent(
     .from(parentStudents)
     .innerJoin(students, eq(parentStudents.studentId, students.id))
     .innerJoin(users, eq(students.userId, users.id))
-    .leftJoin(groups, and(eq(students.groupId, groups.id), isNull(groups.deletedAt)))
+    .leftJoin(groups, eq(students.groupId, groups.id))
     .where(eq(parentStudents.parentUserId, parentUserId))
     .orderBy(asc(users.fullName));
 
@@ -161,7 +161,7 @@ export function createUsersRouter(
           groupName: groups.name,
         })
         .from(students)
-        .leftJoin(groups, and(eq(students.groupId, groups.id), isNull(groups.deletedAt)))
+        .leftJoin(groups, eq(students.groupId, groups.id))
         .where(eq(students.userId, row.id))
         .limit(1);
 
@@ -264,7 +264,7 @@ export function createUsersRouter(
               groupName: groups.name,
             })
             .from(students)
-            .leftJoin(groups, and(eq(students.groupId, groups.id), isNull(groups.deletedAt)))
+            .leftJoin(groups, eq(students.groupId, groups.id))
             .where(inArray(students.userId, studentUserIds));
 
           for (const sRow of studentRows) {
@@ -510,20 +510,22 @@ export function createUsersRouter(
           }
         }
 
+        let resolvedGroupName: string | null = null;
         if (existing.roleName === 'student' && input.groupId) {
           const [validGroup] = await db
-            .select({ id: groups.id })
+            .select({ id: groups.id, name: groups.name })
             .from(groups)
-            .where(and(eq(groups.id, input.groupId), isNull(groups.deletedAt)))
+            .where(eq(groups.id, input.groupId))
             .limit(1);
 
           if (!validGroup) {
             res.status(400).json({ error: 'Selected student group does not exist' });
             return;
           }
+          resolvedGroupName = validGroup.name;
         }
 
-        await db.transaction(async (tx) => {
+        const fallbackUser = await db.transaction(async (tx) => {
           const changedFields: string[] = [];
           const userPatch: Partial<typeof users.$inferInsert> = {};
 
@@ -555,6 +557,9 @@ export function createUsersRouter(
           if (input.isActive === false && existing.isActive) {
             await tx.delete(sessions).where(eq(sessions.userId, id));
           }
+
+          let fallbackTeacherProfile: TeacherAccountProfileDto | null = null;
+          let fallbackStudentProfile: StudentAccountProfileDto | null = null;
 
           if (
             existing.roleName === 'teacher' &&
@@ -603,6 +608,16 @@ export function createUsersRouter(
                   .set(teacherPatch)
                   .where(eq(teachers.id, existingTeacher.id));
               }
+
+              fallbackTeacherProfile = {
+                teacherId: existingTeacher.id,
+                employeeCode: teacherPatch.employeeCode ?? existingTeacher.employeeCode,
+                specialization:
+                  teacherPatch.specialization !== undefined
+                    ? teacherPatch.specialization
+                    : existingTeacher.specialization,
+                phone: teacherPatch.phone !== undefined ? teacherPatch.phone : existingTeacher.phone,
+              };
             }
           }
 
@@ -653,6 +668,19 @@ export function createUsersRouter(
                   .set(studentPatch)
                   .where(eq(students.id, existingStudent.id));
               }
+
+              const nextGroupId =
+                studentPatch.groupId !== undefined ? studentPatch.groupId : existingStudent.groupId;
+              fallbackStudentProfile = {
+                studentId: existingStudent.id,
+                studentCode: studentPatch.studentCode ?? existingStudent.studentCode,
+                dateOfBirth:
+                  studentPatch.dateOfBirth !== undefined
+                    ? studentPatch.dateOfBirth
+                    : existingStudent.dateOfBirth,
+                groupId: nextGroupId ?? null,
+                groupName: nextGroupId ? resolvedGroupName : null,
+              };
             }
           }
 
@@ -672,15 +700,47 @@ export function createUsersRouter(
               },
             });
           }
+
+          return {
+            id: existing.id,
+            username: existing.username,
+            email: userPatch.email ?? existing.email,
+            fullName: userPatch.fullName ?? existing.fullName,
+            role: existing.roleName as UserRole,
+            preferredLang: ((userPatch.preferredLang ?? existing.preferredLang) === 'ar'
+              ? 'ar'
+              : 'en') as SupportedLang,
+            isActive:
+              userPatch.isActive !== undefined ? userPatch.isActive : existing.isActive,
+            createdAt: existing.createdAt.toISOString(),
+            teacherProfile: fallbackTeacherProfile,
+            studentProfile: fallbackStudentProfile,
+            emailVerificationSupported: false,
+          } satisfies UserAccountDetailsDto;
         });
 
-        const updatedUser = await loadUserAccountDetails(db, id);
+        let updatedUser: UserAccountDetailsDto | null = null;
+        let responseRefreshFailed = false;
+        try {
+          updatedUser = await loadUserAccountDetails(db, id);
+        } catch (refreshError) {
+          responseRefreshFailed = true;
+          console.error(
+            `[USERS] Post-commit user reload failed for userId=${id}:`,
+            refreshError,
+          );
+          updatedUser = fallbackUser;
+        }
+
         if (!updatedUser) {
           res.status(404).json({ error: 'User not found' });
           return;
         }
 
-        res.json({ user: updatedUser });
+        res.json({
+          user: updatedUser,
+          ...(responseRefreshFailed ? { partialResponse: true } : {}),
+        });
       } catch (error) {
         if (getPgErrorCode(error) === '23505') {
           res.status(409).json({ error: 'Email or profile code already exists' });
@@ -968,7 +1028,17 @@ export function createUsersRouter(
           return inserted.length;
         });
 
-        const items = await fetchLinkedChildrenForParent(db, parentRow.id);
+        let items: ParentChildLinkDto[] = [];
+        let responseRefreshFailed = false;
+        try {
+          items = await fetchLinkedChildrenForParent(db, parentRow.id);
+        } catch (refreshError) {
+          responseRefreshFailed = true;
+          console.error(
+            `[USERS] Post-commit children reload failed for parentUserId=${parentRow.id}:`,
+            refreshError,
+          );
+        }
         const alreadyLinkedCount = uniqueStudentIds.length - addedCount;
 
         res.status(addedCount > 0 ? 201 : 200).json({
@@ -977,7 +1047,8 @@ export function createUsersRouter(
           addedCount,
           alreadyLinkedCount,
           items,
-        } satisfies LinkParentStudentsResponseDto);
+          ...(responseRefreshFailed ? { partialResponse: true } : {}),
+        } satisfies LinkParentStudentsResponseDto & { partialResponse?: boolean });
       } catch (error) {
         next(error);
       }

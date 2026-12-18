@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
-import type { AuthUser } from '../../shared/schemas.ts';
+import type { AuthUser, UserRole } from '../../shared/schemas.ts';
 import { getRawSqlClient } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import {
@@ -10,6 +10,7 @@ import {
   isCursorExpired,
 } from '../lib/syncCursor.ts';
 import { requireAuth } from '../middleware/auth.ts';
+import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { groups } from '../schema.ts';
 import {
@@ -550,20 +551,74 @@ export async function defaultExecutePush(
   };
 }
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALLOWED_SYNC_PULL_ROLES = new Set<UserRole>(['admin', 'teacher', 'student', 'parent']);
+
+export type RawSyncSqlClient = NonNullable<ReturnType<typeof getRawSqlClient>>;
+
+interface SyncChangeLogRow {
+  event_id: string;
+  publish_seq: string;
+  entity_type: string;
+  entity_id: string;
+  event_type: string;
+  envelope_version: number;
+  event_schema_version: number;
+  ignorable: boolean;
+  entity_version: number;
+  actor_user_id: string | null;
+  correlation_id: string | null;
+  occurred_at: Date | string;
+  payload: Record<string, unknown>;
+}
+
+function createPullHttpError(message: string, statusCode: number, code: string): Error {
+  const err = new Error(message) as Error & { statusCode?: number; code?: string };
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
+
 export async function defaultExecutePull(
-  _authUser: AuthUser,
+  authUser: AuthUser,
   entityType: string,
   rawCursor: string | null,
   limit: number,
+  sqlClient?: RawSyncSqlClient,
 ): Promise<SyncPullOutcome> {
-  if (entityType !== 'group') {
-    const err = new Error(`Incremental pull not yet enabled for "${entityType}"`);
-    (err as Error & { statusCode?: number; code?: string }).statusCode = 422;
-    (err as Error & { statusCode?: number; code?: string }).code = 'SYNC_ENTITY_NOT_ENABLED';
-    throw err;
+  // Fail-closed authentication & role check derived strictly from trusted server session (`authUser`).
+  if (!authUser || typeof authUser.id !== 'string' || !authUser.id.trim()) {
+    throw createPullHttpError('Authentication required', 401, 'UNAUTHORIZED');
   }
 
-  const sql = getRawSqlClient();
+  const trustedUserId = authUser.id.trim();
+  if (!UUID_PATTERN.test(trustedUserId)) {
+    throw createPullHttpError('Invalid authenticated user context', 403, 'FORBIDDEN');
+  }
+
+  if (authUser.isActive !== true) {
+    throw createPullHttpError('Inactive user cannot pull sync events', 403, 'FORBIDDEN');
+  }
+
+  if (
+    typeof authUser.role !== 'string' ||
+    !ALLOWED_SYNC_PULL_ROLES.has(authUser.role as UserRole)
+  ) {
+    throw createPullHttpError('Insufficient permissions', 403, 'FORBIDDEN');
+  }
+
+  const trustedRole = authUser.role as UserRole;
+
+  if (entityType !== 'group') {
+    throw createPullHttpError(
+      `Incremental pull not yet enabled for "${entityType}"`,
+      422,
+      'SYNC_ENTITY_NOT_ENABLED',
+    );
+  }
+
+  const sql = sqlClient ?? getRawSqlClient();
   if (!sql) {
     throw new Error('Database not configured');
   }
@@ -586,52 +641,180 @@ export async function defaultExecutePull(
   const effectiveCursor = cursorSeq ?? 0n;
 
   if (isCursorExpired(effectiveCursor, minRetainedSeq)) {
-    const err = new Error(
+    throw createPullHttpError(
       `Sync cursor ${effectiveCursor.toString()} has expired before retained window starting at ${minRetainedSeq.toString()}; full resync required`,
+      410,
+      'CURSOR_EXPIRED',
     );
-    (err as Error & { statusCode?: number; code?: string }).statusCode = 410;
-    (err as Error & { statusCode?: number; code?: string }).code = 'CURSOR_EXPIRED';
-    throw err;
   }
 
   const fetchLimit = limit + 1;
-  const rows = await sql<
-    Array<{
-      event_id: string;
-      publish_seq: string;
-      entity_type: string;
-      entity_id: string;
-      event_type: string;
-      envelope_version: number;
-      event_schema_version: number;
-      ignorable: boolean;
-      entity_version: number;
-      actor_user_id: string | null;
-      correlation_id: string | null;
-      occurred_at: Date | string;
-      payload: Record<string, unknown>;
-    }>
-  >`
-    SELECT
-      c.event_id::text,
-      c.publish_seq::text,
-      c.entity_type,
-      c.entity_id::text,
-      c.event_type,
-      c.envelope_version,
-      c.event_schema_version,
-      c.ignorable,
-      c.entity_version,
-      c.actor_user_id::text,
-      c.correlation_id,
-      c.occurred_at,
-      c.payload
-    FROM schoolhub.sync_change_log c
-    WHERE c.entity_type = ${entityType}
-      AND c.publish_seq > ${effectiveCursor.toString()}::bigint
-    ORDER BY c.publish_seq ASC
-    LIMIT ${fetchLimit}
-  `;
+  const cursorParam = effectiveCursor.toString();
+
+  // Enforce authorization and data scope strictly inside the PostgreSQL query (zero unfiltered fetch,
+  // zero N+1 queries). Never trusts any client-supplied role/groupId/userId.
+  let rows: SyncChangeLogRow[];
+  switch (trustedRole) {
+    case 'admin': {
+      rows = await sql<SyncChangeLogRow[]>`
+        SELECT
+          c.event_id::text,
+          c.publish_seq::text,
+          c.entity_type,
+          c.entity_id::text,
+          c.event_type,
+          c.envelope_version,
+          c.event_schema_version,
+          c.ignorable,
+          c.entity_version,
+          c.actor_user_id::text,
+          c.correlation_id,
+          c.occurred_at,
+          c.payload
+        FROM schoolhub.sync_change_log c
+        WHERE c.entity_type = ${entityType}
+          AND c.publish_seq > ${cursorParam}::bigint
+          AND EXISTS (
+            SELECT 1
+              FROM schoolhub.users u
+              INNER JOIN schoolhub.roles r ON r.id = u.role_id
+             WHERE u.id = ${trustedUserId}::uuid
+               AND u.is_active = TRUE
+               AND r.name = 'admin'
+          )
+        ORDER BY c.publish_seq ASC
+        LIMIT ${fetchLimit}
+      `;
+      break;
+    }
+
+    case 'teacher': {
+      rows = await sql<SyncChangeLogRow[]>`
+        SELECT
+          c.event_id::text,
+          c.publish_seq::text,
+          c.entity_type,
+          c.entity_id::text,
+          c.event_type,
+          c.envelope_version,
+          c.event_schema_version,
+          c.ignorable,
+          c.entity_version,
+          c.actor_user_id::text,
+          c.correlation_id,
+          c.occurred_at,
+          c.payload
+        FROM schoolhub.sync_change_log c
+        WHERE c.entity_type = ${entityType}
+          AND c.entity_id IS NOT NULL
+          AND (NOT (c.payload ? 'id') OR c.payload->>'id' = c.entity_id::text)
+          AND c.publish_seq > ${cursorParam}::bigint
+          AND EXISTS (
+            SELECT 1
+              FROM schoolhub.teachers t
+              INNER JOIN schoolhub.users u ON u.id = t.user_id
+              INNER JOIN schoolhub.roles r ON r.id = u.role_id
+              INNER JOIN schoolhub.timetable_entries te ON te.teacher_id = t.id
+              INNER JOIN schoolhub.groups g ON g.id = te.group_id
+              INNER JOIN schoolhub.academic_years ay ON ay.is_current = TRUE
+             WHERE t.user_id = ${trustedUserId}::uuid
+               AND u.is_active = TRUE
+               AND r.name = 'teacher'
+               AND te.group_id = c.entity_id
+               AND (
+                 g.academic_year_id = ay.id
+                 OR (g.academic_year_id IS NULL AND g.academic_year = ay.name)
+               )
+          )
+        ORDER BY c.publish_seq ASC
+        LIMIT ${fetchLimit}
+      `;
+      break;
+    }
+
+    case 'student': {
+      rows = await sql<SyncChangeLogRow[]>`
+        SELECT
+          c.event_id::text,
+          c.publish_seq::text,
+          c.entity_type,
+          c.entity_id::text,
+          c.event_type,
+          c.envelope_version,
+          c.event_schema_version,
+          c.ignorable,
+          c.entity_version,
+          c.actor_user_id::text,
+          c.correlation_id,
+          c.occurred_at,
+          c.payload
+        FROM schoolhub.sync_change_log c
+        WHERE c.entity_type = ${entityType}
+          AND c.entity_id IS NOT NULL
+          AND (NOT (c.payload ? 'id') OR c.payload->>'id' = c.entity_id::text)
+          AND c.publish_seq > ${cursorParam}::bigint
+          AND EXISTS (
+            SELECT 1
+              FROM schoolhub.students s
+              INNER JOIN schoolhub.users u ON u.id = s.user_id
+              INNER JOIN schoolhub.roles r ON r.id = u.role_id
+              INNER JOIN schoolhub.groups g ON g.id = s.group_id
+             WHERE s.user_id = ${trustedUserId}::uuid
+               AND u.is_active = TRUE
+               AND r.name = 'student'
+               AND s.group_id = c.entity_id
+          )
+        ORDER BY c.publish_seq ASC
+        LIMIT ${fetchLimit}
+      `;
+      break;
+    }
+
+    case 'parent': {
+      rows = await sql<SyncChangeLogRow[]>`
+        SELECT
+          c.event_id::text,
+          c.publish_seq::text,
+          c.entity_type,
+          c.entity_id::text,
+          c.event_type,
+          c.envelope_version,
+          c.event_schema_version,
+          c.ignorable,
+          c.entity_version,
+          c.actor_user_id::text,
+          c.correlation_id,
+          c.occurred_at,
+          c.payload
+        FROM schoolhub.sync_change_log c
+        WHERE c.entity_type = ${entityType}
+          AND c.entity_id IS NOT NULL
+          AND (NOT (c.payload ? 'id') OR c.payload->>'id' = c.entity_id::text)
+          AND c.publish_seq > ${cursorParam}::bigint
+          AND EXISTS (
+            SELECT 1
+              FROM schoolhub.parent_students ps
+              INNER JOIN schoolhub.users pu ON pu.id = ps.parent_user_id
+              INNER JOIN schoolhub.roles pr ON pr.id = pu.role_id
+              INNER JOIN schoolhub.students s ON s.id = ps.student_id
+              INNER JOIN schoolhub.users su ON su.id = s.user_id
+              INNER JOIN schoolhub.groups g ON g.id = s.group_id
+             WHERE ps.parent_user_id = ${trustedUserId}::uuid
+               AND pu.is_active = TRUE
+               AND pr.name = 'parent'
+               AND su.is_active = TRUE
+               AND s.group_id = c.entity_id
+          )
+        ORDER BY c.publish_seq ASC
+        LIMIT ${fetchLimit}
+      `;
+      break;
+    }
+
+    default: {
+      throw createPullHttpError('Insufficient permissions', 403, 'FORBIDDEN');
+    }
+  }
 
   const hasMore = rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
@@ -835,9 +1018,24 @@ export function createSyncRouter(deps?: SyncRouterDependencies): Router {
   router.get(
     '/pull',
     validateRequest({ query: syncPullQuerySchema }),
+    (req, res, next) => {
+      const entityType =
+        typeof req.query.entityType === 'string' ? req.query.entityType.trim() : '';
+      if (entityType === 'group') {
+        void requirePermission('groups.read', {
+          legacyRoles: ['admin', 'teacher', 'student', 'parent'],
+        })(req, res, next);
+        return;
+      }
+      next();
+    },
     async (req, res, next) => {
       try {
-        const authUser = req.authUser!;
+        const authUser = req.authUser;
+        if (!authUser) {
+          res.status(401).json({ error: 'Authentication required' });
+          return;
+        }
         const query = syncPullQuerySchema.parse(req.query);
         const result = await pullHandler(
           authUser,
@@ -876,7 +1074,10 @@ export function createSyncRouter(deps?: SyncRouterDependencies): Router {
             ? Number((error as { statusCode?: unknown }).statusCode)
             : NaN;
         if (Number.isFinite(statusCode) && statusCode >= 400 && statusCode < 500) {
-          res.status(statusCode).json({ error: error instanceof Error ? error.message : 'Request rejected' });
+          res.status(statusCode).json({
+            error: error instanceof Error ? error.message : 'Request rejected',
+            ...(customCode ? { code: customCode } : {}),
+          });
           return;
         }
         next(error);

@@ -210,29 +210,211 @@ export function isDbConnectivityError(error: unknown): boolean {
   ].includes(code);
 }
 
-export async function ensureSchemaApplied(): Promise<void> {
-  if (dbDetached || !client) {
-    return;
+export type SchemaMigrationCallSource = 'startup' | 'reconnect' | 'manual';
+
+export interface SchemaMigrationPolicyInput {
+  nodeEnv: string;
+  hasDatabaseUrl: boolean;
+  dbDetached: boolean;
+  allowDevSchemaMigration: string | undefined;
+  source: SchemaMigrationCallSource;
+}
+
+export type SchemaMigrationDenyReason =
+  | 'STARTUP_AUTO_MIGRATION_DISABLED'
+  | 'RECONNECT_AUTO_MIGRATION_DISABLED'
+  | 'PRODUCTION_MIGRATION_FORBIDDEN'
+  | 'NON_DEVELOPMENT_ENVIRONMENT'
+  | 'EXPLICIT_MIGRATION_FLAG_REQUIRED'
+  | 'DATABASE_NOT_CONFIGURED';
+
+export type SchemaMigrationPolicyResult =
+  | {
+      allowed: true;
+      reason: 'ALLOWED';
+      message: string;
+    }
+  | {
+      allowed: false;
+      reason: SchemaMigrationDenyReason;
+      message: string;
+    };
+
+export class SchemaMigrationPolicyError extends Error {
+  readonly reason: SchemaMigrationDenyReason;
+
+  constructor(reason: SchemaMigrationDenyReason, message: string) {
+    super(message);
+    this.name = 'SchemaMigrationPolicyError';
+    this.reason = reason;
+  }
+}
+
+export function evaluateSchemaMigrationPolicy(
+  input: SchemaMigrationPolicyInput,
+): SchemaMigrationPolicyResult {
+  if (input.source === 'startup') {
+    return {
+      allowed: false,
+      reason: 'STARTUP_AUTO_MIGRATION_DISABLED',
+      message: 'Automatic schema migration during server startup is disabled.',
+    };
   }
 
-  const checkRows = await client<
-    Array<{ roles_tbl: string | null; users_tbl: string | null; jobs_tbl: string | null }>
+  if (input.source === 'reconnect') {
+    return {
+      allowed: false,
+      reason: 'RECONNECT_AUTO_MIGRATION_DISABLED',
+      message: 'Automatic schema migration during database reconnect is disabled.',
+    };
+  }
+
+  if (input.nodeEnv === 'production') {
+    return {
+      allowed: false,
+      reason: 'PRODUCTION_MIGRATION_FORBIDDEN',
+      message: 'Schema migration execution from application code is forbidden in production.',
+    };
+  }
+
+  if (input.nodeEnv !== 'development') {
+    return {
+      allowed: false,
+      reason: 'NON_DEVELOPMENT_ENVIRONMENT',
+      message: `Schema migration execution is forbidden when NODE_ENV="${input.nodeEnv}".`,
+    };
+  }
+
+  if (String(input.allowDevSchemaMigration ?? '').trim().toLowerCase() !== 'true') {
+    return {
+      allowed: false,
+      reason: 'EXPLICIT_MIGRATION_FLAG_REQUIRED',
+      message:
+        'Manual development schema migration requires ALLOW_DEV_SCHEMA_MIGRATION=true.',
+    };
+  }
+
+  if (!input.hasDatabaseUrl || input.dbDetached) {
+    return {
+      allowed: false,
+      reason: 'DATABASE_NOT_CONFIGURED',
+      message: 'DATABASE_URL is not configured or database connection is detached.',
+    };
+  }
+
+  return {
+    allowed: true,
+    reason: 'ALLOWED',
+    message: 'Manual development schema migration explicitly authorized.',
+  };
+}
+
+export type SchemaMigrationSqlClient = {
+  <T extends object[] = Record<string, unknown>[]>(
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ): Promise<T>;
+  unsafe(query: string): Promise<unknown>;
+};
+
+export interface EnsureSchemaAppliedOptions {
+  source?: SchemaMigrationCallSource;
+  nodeEnv?: string;
+  hasDatabaseUrl?: boolean;
+  dbDetached?: boolean;
+  allowDevSchemaMigration?: string | undefined;
+  sqlClient?: SchemaMigrationSqlClient | null;
+  readSqlFile?: (filePath: string) => Promise<string>;
+}
+
+export async function ensureSchemaApplied(
+  options?: EnsureSchemaAppliedOptions,
+): Promise<void> {
+  const source = options?.source ?? 'manual';
+  const nodeEnv = options?.nodeEnv ?? env.nodeEnv;
+  const hasDatabaseUrl = options?.hasDatabaseUrl ?? Boolean(env.databaseUrl);
+  const effectiveDetached = options?.dbDetached ?? dbDetached;
+  const allowDevSchemaMigration =
+    options && 'allowDevSchemaMigration' in options
+      ? options.allowDevSchemaMigration
+      : process.env.ALLOW_DEV_SCHEMA_MIGRATION;
+
+  const policy = evaluateSchemaMigrationPolicy({
+    nodeEnv,
+    hasDatabaseUrl,
+    dbDetached: effectiveDetached,
+    allowDevSchemaMigration,
+    source,
+  });
+
+  if (!policy.allowed) {
+    throw new SchemaMigrationPolicyError(policy.reason, policy.message);
+  }
+
+  const sqlClient =
+    options && 'sqlClient' in options
+      ? options.sqlClient
+      : (client as unknown as SchemaMigrationSqlClient | null);
+
+  if (!sqlClient) {
+    throw new SchemaMigrationPolicyError(
+      'DATABASE_NOT_CONFIGURED',
+      'Database SQL client is not initialized.',
+    );
+  }
+
+  const readSqlFile =
+    options?.readSqlFile ?? ((filePath: string) => fs.readFile(filePath, 'utf8'));
+
+  const checkRows = await sqlClient<
+    Array<{
+      roles_tbl: string | null;
+      users_tbl: string | null;
+      jobs_tbl: string | null;
+      edupage_sub_tbl: string | null;
+      edupage_grades_tbl: string | null;
+      edupage_invoices_tbl: string | null;
+      edupage_canteen_tbl: string | null;
+      edupage_pickups_tbl: string | null;
+    }>
   >`
     SELECT
       to_regclass('schoolhub.roles')::text AS roles_tbl,
       to_regclass('schoolhub.users')::text AS users_tbl,
-      to_regclass('schoolhub.background_jobs')::text AS jobs_tbl
+      to_regclass('schoolhub.background_jobs')::text AS jobs_tbl,
+      to_regclass('schoolhub.teacher_substitutions')::text AS edupage_sub_tbl,
+      to_regclass('schoolhub.student_grades')::text AS edupage_grades_tbl,
+      to_regclass('schoolhub.school_invoices')::text AS edupage_invoices_tbl,
+      to_regclass('schoolhub.canteen_items')::text AS edupage_canteen_tbl,
+      to_regclass('schoolhub.student_pickups')::text AS edupage_pickups_tbl
   `;
 
   const row = checkRows[0];
-  if (row?.roles_tbl && row?.users_tbl && row?.jobs_tbl) {
+  if (!row?.roles_tbl || !row?.users_tbl || !row?.jobs_tbl) {
+    const schemaPath = path.resolve(process.cwd(), 'supabase', 'schema.sql');
+    const schemaSql = await readSqlFile(schemaPath);
+    await sqlClient.unsafe(schemaSql);
+    console.info('[SchoolHub] Applied supabase/schema.sql to PostgreSQL database.');
     return;
   }
 
-  const schemaPath = path.resolve(process.cwd(), 'supabase', 'schema.sql');
-  const schemaSql = await fs.readFile(schemaPath, 'utf8');
-  await client.unsafe(schemaSql);
-  console.info('[SchoolHub] Applied supabase/schema.sql to PostgreSQL database.');
+  if (
+    !row.edupage_sub_tbl ||
+    !row.edupage_grades_tbl ||
+    !row.edupage_invoices_tbl ||
+    !row.edupage_canteen_tbl ||
+    !row.edupage_pickups_tbl
+  ) {
+    const migrationPath = path.resolve(
+      process.cwd(),
+      'supabase',
+      'migrations',
+      '20261218000000_edupage_modules.sql',
+    );
+    const migrationSql = await readSqlFile(migrationPath);
+    await sqlClient.unsafe(migrationSql);
+    console.info('[SchoolHub] Applied EduPage modules migration to PostgreSQL database.');
+  }
 }
 
 export async function ensureBaseRoles(): Promise<void> {
