@@ -88,6 +88,8 @@ export function Layout({ pageTitle, children }: LayoutProps) {
   const [isAiLoading, setIsAiLoading] = useState(false);
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   const handleAiSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!aiInput.trim() || isAiLoading) return;
@@ -95,24 +97,91 @@ export function Layout({ pageTitle, children }: LayoutProps) {
     setAiInput('');
     setAiMessages((prev) => [...prev, { role: 'user', text: userMsg }]);
     setIsAiLoading(true);
+    setAiMessages((prev) => [...prev, { role: 'assistant', text: '' }]);
+
+    abortControllerRef.current = new AbortController();
+
     try {
-      const data = await apiRequest<{ reply: string }>('/api/ai/chat', {
+      const response = await fetch('/api/ai/chat', {
         method: 'POST',
-        body: { prompt: userMsg },
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: userMsg, stream: true }),
+        signal: abortControllerRef.current.signal,
       });
-      setAiMessages((prev) => [...prev, { role: 'assistant', text: data.reply }]);
-    } catch {
-      setAiMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          text: i18n.language === 'ar'
-            ? 'عذراً، حدث خطأ أثناء الاتصال بمساعد الذكاء الاصطناعي.'
-            : 'Sorry, an error occurred while communicating with the AI assistant.',
-        },
-      ]);
+
+      if (!response.ok || !response.body) {
+        throw new Error('Failed to start AI stream');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let accumulatedText = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        const lines = chunk.split('\n');
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const dataStr = line.slice(6).trim();
+            if (dataStr === '[DONE]') break;
+            try {
+              const parsed = JSON.parse(dataStr);
+              if (parsed.text) {
+                accumulatedText += parsed.text;
+                setAiMessages((prev) => {
+                  const copy = [...prev];
+                  copy[copy.length - 1] = { role: 'assistant', text: accumulatedText };
+                  return copy;
+                });
+              } else if (parsed.error) {
+                accumulatedText += `\n[Error: ${parsed.error}]`;
+                setAiMessages((prev) => {
+                  const copy = [...prev];
+                  copy[copy.length - 1] = { role: 'assistant', text: accumulatedText };
+                  return copy;
+                });
+              }
+            } catch {}
+          }
+        }
+      }
+
+      if (!accumulatedText) {
+        setAiMessages((prev) => {
+          const copy = [...prev];
+          copy[copy.length - 1] = {
+            role: 'assistant',
+            text: i18n.language === 'ar' ? 'لم يتم توليد أي رد.' : 'No response generated.',
+          };
+          return copy;
+        });
+      }
+    } catch (err: any) {
+      if (err.name === 'AbortError') return;
+      setAiMessages((prev) => {
+        const copy = [...prev];
+        if (copy[copy.length - 1]?.role === 'assistant' && !copy[copy.length - 1]?.text) {
+          copy[copy.length - 1] = {
+            role: 'assistant',
+            text: i18n.language === 'ar'
+              ? 'عذراً، حدث خطأ أثناء الاتصال بمساعد الذكاء الاصطناعي.'
+              : 'Sorry, an error occurred while communicating with the AI assistant.',
+          };
+        } else {
+          copy.push({
+            role: 'assistant',
+            text: i18n.language === 'ar'
+              ? 'عذراً، حدث خطأ أثناء الاتصال بمساعد الذكاء الاصطناعي.'
+              : 'Sorry, an error occurred while communicating with the AI assistant.',
+          });
+        }
+        return copy;
+      });
     } finally {
       setIsAiLoading(false);
+      abortControllerRef.current = null;
     }
   };
 
