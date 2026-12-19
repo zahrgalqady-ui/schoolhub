@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { Router } from 'express';
 import {
@@ -7,10 +7,12 @@ import {
   createStudentPickupSchema,
   createSubstitutionSchema,
   idParamSchema,
+  studentAnalyticsQuerySchema,
   updateInvoiceStatusSchema,
   updatePickupStatusSchema,
   updateSubstitutionStatusSchema,
   upsertStudentGradeSchema,
+  type AnalyticsGroupOptionDto,
   type CanteenItemDto,
   type EduPageLiveBarResponseDto,
   type EduPageLivePeriodSlotDto,
@@ -23,6 +25,7 @@ import {
   type TeacherSubstitutionDto,
   type WeekDay,
 } from '../../shared/schemas.ts';
+import { computeStudentAnalytics } from '../../shared/studentAnalytics.ts';
 import { getDb, type AppDatabase } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
@@ -414,7 +417,9 @@ edupageRouter.get('/grades', async (req, res, next) => {
         studentId: studentGrades.studentId,
         studentName: users.fullName,
         studentCode: students.studentCode,
+        groupId: students.groupId,
         groupName: groups.name,
+        gradeLevel: groups.gradeLevel,
         subjectId: studentGrades.subjectId,
         subjectName: subjects.name,
         subjectNameAr: subjects.nameAr,
@@ -440,7 +445,9 @@ edupageRouter.get('/grades', async (req, res, next) => {
       studentId: r.studentId,
       studentName: r.studentName,
       studentCode: r.studentCode,
+      groupId: r.groupId,
       groupName: r.groupName,
+      gradeLevel: r.gradeLevel ?? null,
       subjectId: r.subjectId,
       subjectName: r.subjectName,
       subjectNameAr: r.subjectNameAr,
@@ -459,6 +466,117 @@ edupageRouter.get('/grades', async (req, res, next) => {
     next(error);
   }
 });
+
+edupageRouter.get(
+  '/grades/analytics',
+  validateRequest({ query: studentAnalyticsQuerySchema }),
+  async (req, res, next) => {
+    try {
+      const db = dbProvider();
+      const authUser = req.authUser!;
+      const filters = studentAnalyticsQuerySchema.parse(req.query);
+      const { studentIds, groupIds } = await getScopedStudentIds(db, authUser.id, authUser.role);
+      const isStaff = authUser.role === 'admin' || authUser.role === 'teacher';
+
+      const gradeScopeWhere = (() => {
+        if (isStaff) return undefined;
+        return studentIds.length > 0 ? inArray(studentGrades.studentId, studentIds) : sql`false`;
+      })();
+
+      const groupScopeWhere = (() => {
+        if (isStaff) return isNull(groups.deletedAt);
+        return groupIds.length > 0
+          ? and(isNull(groups.deletedAt), inArray(groups.id, groupIds))
+          : sql`false`;
+      })();
+
+      const studentCountScopeWhere = (() => {
+        if (isStaff) return undefined;
+        return studentIds.length > 0 ? inArray(students.id, studentIds) : sql`false`;
+      })();
+
+      const [groupRows, studentCountRows, gradeRows] = await Promise.all([
+        db
+          .select({
+            id: groups.id,
+            name: groups.name,
+            gradeLevel: groups.gradeLevel,
+          })
+          .from(groups)
+          .where(groupScopeWhere)
+          .orderBy(asc(groups.gradeLevel), asc(groups.name)),
+        db
+          .select({
+            groupId: students.groupId,
+            cnt: sql<number>`count(*)::int`,
+          })
+          .from(students)
+          .where(studentCountScopeWhere)
+          .groupBy(students.groupId),
+        db
+          .select({
+            studentId: studentGrades.studentId,
+            studentName: users.fullName,
+            studentCode: students.studentCode,
+            groupId: students.groupId,
+            groupName: groups.name,
+            gradeLevel: groups.gradeLevel,
+            term: studentGrades.term,
+            courseworkScore: studentGrades.courseworkScore,
+            midtermScore: studentGrades.midtermScore,
+            oralLabScore: studentGrades.oralLabScore,
+            finalScore: studentGrades.finalScore,
+          })
+          .from(studentGrades)
+          .innerJoin(students, eq(studentGrades.studentId, students.id))
+          .innerJoin(users, eq(students.userId, users.id))
+          .leftJoin(groups, eq(students.groupId, groups.id))
+          .where(gradeScopeWhere),
+      ]);
+
+      const countByGroupId = new Map<string, number>();
+      let unassignedEnrolledCount = 0;
+      for (const row of studentCountRows) {
+        if (row.groupId) {
+          countByGroupId.set(row.groupId, Number(row.cnt ?? 0));
+        } else {
+          unassignedEnrolledCount = Number(row.cnt ?? 0);
+        }
+      }
+
+      const analyticsGroups: AnalyticsGroupOptionDto[] = groupRows.map((g) => ({
+        id: g.id,
+        name: g.name,
+        gradeLevel: g.gradeLevel,
+        enrolledStudentsCount: countByGroupId.get(g.id) ?? 0,
+      }));
+
+      const analytics = computeStudentAnalytics({
+        groups: analyticsGroups,
+        unassignedEnrolledCount,
+        gradeRows: gradeRows.map((r) => ({
+          studentId: r.studentId,
+          studentName: r.studentName,
+          studentCode: r.studentCode,
+          groupId: r.groupId,
+          groupName: r.groupName,
+          gradeLevel: r.gradeLevel,
+          term: r.term,
+          totalScore: r.courseworkScore + r.midtermScore + r.oralLabScore + r.finalScore,
+        })),
+        filters: {
+          gradeLevel: filters.gradeLevel ?? null,
+          groupId: filters.groupId ?? null,
+          term: filters.term ?? null,
+        },
+      });
+
+      res.json(analytics);
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 edupageRouter.post(
   '/grades',

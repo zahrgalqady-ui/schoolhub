@@ -29,6 +29,7 @@ import { EduPageAlertBanners } from '../components/EduPageAlertBanners.tsx';
 import { EduPageLiveTimetableBar } from '../components/EduPageLiveTimetableBar.tsx';
 import { EduPageServicesGrid } from '../components/EduPageServicesGrid.tsx';
 import { Layout } from '../components/Layout.tsx';
+import { StudentResultsAnalytics } from '../components/StudentResultsAnalytics.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { apiRequest } from '../lib/api.ts';
 import { fetchParentChildren, fetchStudentParents } from '../lib/parentStudent.ts';
@@ -363,6 +364,9 @@ export function DashboardPage() {
           />
         ) : (
           <div className="space-y-6">
+
+        {/* Student Results Analytics by Stage & Class Group */}
+        <StudentResultsAnalytics />
 
         {/* Role-specific KPI Row */}
         <section className="grid grid-cols-2 gap-4 lg:grid-cols-5">

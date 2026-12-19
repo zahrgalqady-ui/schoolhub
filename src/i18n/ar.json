@@ -812,5 +812,51 @@
       "rejected": "مرفوض",
       "enrolled": "تم التسجيل"
     }
+  },
+  "studentAnalytics": {
+    "title": "نتائج تحليل الطلاب",
+    "subtitle": "مقارنة متوسط الدرجات (من {{max}}) ونسبة النجاح (≥ {{pass}}) حسب المرحلة الدراسية ومجموعة الصفوف",
+    "exportExcel": "تصدير إلى Excel",
+    "exporting": "جاري التصدير...",
+    "exportSuccess": "تم تصدير ملف التحليل بنجاح: {{filename}}",
+    "exportFailed": "تعذر تصدير ملف Excel. يرجى المحاولة مرة أخرى.",
+    "stageFilter": "المرحلة الدراسية",
+    "allStages": "الكل (جميع المراحل)",
+    "unassigned": "غير مصنف",
+    "groupFilter": "مجموعة الصف / الشعبة",
+    "allGroups": "الكل (جميع الصفوف)",
+    "termFilter": "الفصل الدراسي",
+    "allTerms": "الكل (جميع الفصول)",
+    "kpi": {
+      "gradedStudents": "الطلاب المقيّمون",
+      "averageScore": "متوسط الدرجات",
+      "passRate": "نسبة النجاح",
+      "scoreRange": "نطاق الدرجات (أدنى – أعلى)"
+    },
+    "chartTitle": "الرسم البياني المقارن للأداء الأكاديمي",
+    "chartScaleHint": "المقياس من 0 إلى {{max}} لكلٍ من متوسط الدرجات ونسبة النجاح (حد النجاح ≥ {{pass}})",
+    "chartByStage": "حسب المرحلة",
+    "chartByGroup": "حسب الصف / الشعبة",
+    "seriesAverage": "متوسط الدرجات (/{{max}})",
+    "seriesPassRate": "نسبة النجاح (%)",
+    "comparisonTableTitle": "ملخص مقارنة المراحل ومجموعات الصفوف",
+    "groupsCountLabel": "مجموعة",
+    "detailsTableTitle": "تفاصيل درجات الطلاب المفلترة",
+    "studentsCountLabel": "طالب",
+    "emptyGrades": "لا توجد درجات أو مجموعات مطابقة لعوامل التصفية الحالية.",
+    "noGradedStudents": "لا يوجد طلاب مقيّمون في هذا النطاق حتى الآن.",
+    "statusPassed": "ناجح",
+    "statusBelowPass": "دون حد النجاح",
+    "columns": {
+      "stage": "المرحلة",
+      "group": "الصف / المجموعة",
+      "students": "الطلاب المقيّمون",
+      "records": "السجلات",
+      "average": "متوسط الدرجات",
+      "passRate": "نسبة النجاح",
+      "student": "الطالب",
+      "subjectsCount": "عدد المواد",
+      "result": "النتيجة"
+    }
   }
 }

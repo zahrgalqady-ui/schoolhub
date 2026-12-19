@@ -1212,7 +1212,9 @@ export interface StudentGradeDto {
   studentId: string;
   studentName: string;
   studentCode: string;
+  groupId?: string | null;
   groupName: string | null;
+  gradeLevel?: string | null;
   subjectId: string;
   subjectName: string;
   subjectNameAr: string | null;
@@ -1411,6 +1413,76 @@ export interface ApplicationsListResponseDto {
   items: StudentApplicationDto[];
   counts: Record<ApplicationStatus, number>;
 }
+
+export const studentAnalyticsQuerySchema = z.object({
+  gradeLevel: z.string().trim().max(64).optional(),
+  groupId: uuidSchema.optional(),
+  term: z.string().trim().max(40).optional(),
+});
+
+export interface AnalyticsGroupOptionDto {
+  id: string;
+  name: string;
+  gradeLevel: string;
+  enrolledStudentsCount: number;
+}
+
+export interface StudentAnalyticsBucketSummaryDto {
+  key: string;
+  gradeLevel: string;
+  groupId: string | null;
+  groupName: string | null;
+  label: string;
+  enrolledStudentsCount: number;
+  gradedStudentsCount: number;
+  passedStudentsCount: number;
+  recordsCount: number;
+  averageScore: number;
+  passRate: number;
+}
+
+export interface StudentAnalyticsStudentRowDto {
+  studentId: string;
+  studentName: string;
+  studentCode: string;
+  gradeLevel: string;
+  groupId: string | null;
+  groupName: string;
+  recordsCount: number;
+  averageScore: number;
+  highestScore: number;
+  lowestScore: number;
+  passed: boolean;
+}
+
+export interface StudentAnalyticsKpisDto {
+  enrolledStudentsCount: number;
+  gradedStudentsCount: number;
+  passedStudentsCount: number;
+  recordsCount: number;
+  averageScore: number;
+  passRate: number;
+  highestScore: number | null;
+  lowestScore: number | null;
+}
+
+export interface StudentAnalyticsResponseDto {
+  passThreshold: number;
+  maxScore: number;
+  appliedFilters: {
+    gradeLevel: string | null;
+    groupId: string | null;
+    term: string | null;
+  };
+  availableStages: string[];
+  availableGroups: AnalyticsGroupOptionDto[];
+  availableTerms: string[];
+  kpis: StudentAnalyticsKpisDto;
+  stageSummaries: StudentAnalyticsBucketSummaryDto[];
+  groupSummaries: StudentAnalyticsBucketSummaryDto[];
+  studentDetails: StudentAnalyticsStudentRowDto[];
+}
+
 
 
 

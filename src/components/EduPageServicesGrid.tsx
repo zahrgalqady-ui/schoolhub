@@ -43,6 +43,7 @@ import type {
 } from '../../shared/schemas.ts';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { apiRequest } from '../lib/api.ts';
+import { StudentResultsAnalytics } from './StudentResultsAnalytics.tsx';
 
 export interface EduPageServicesGridProps {
   onOpenCreateUserModal?: () => void;
@@ -624,7 +625,7 @@ export function EduPageServicesGrid({
       icon: BarChart3,
       iconColor: 'text-blue-600 dark:text-blue-400',
       bgColor: 'hover:border-blue-400 dark:hover:border-blue-600',
-      action: () => setActiveModal('grades'),
+      action: () => setActiveModal('results'),
     },
     {
       id: 'agenda',
@@ -1026,6 +1027,40 @@ export function EduPageServicesGrid({
         </div>
       )}
 
+      {/* 2b. Student Results Analytics Modal */}
+      {activeModal === 'results' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-6xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400">
+                  <BarChart3 className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                    {t('edupage.modules.results')}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    {t('edupage.modules.resultsSub')}
+                  </p>
+                </div>
+              </div>
+              <button type="button" onClick={closeModal} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <StudentResultsAnalytics />
+
+            <div className="flex justify-end pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button type="button" onClick={closeModal} className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 cursor-pointer">
+                {t('edupage.close')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 3. Certificates & Printouts Modal */}
       {activeModal === 'certificates' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4" role="dialog" aria-modal="true">
@@ -1414,7 +1449,7 @@ export function EduPageServicesGrid({
       )}
 
       {/* 7. Generic Informational EduPage Modal for portal reference tiles */}
-      {activeModal && !['substitution', 'grades', 'certificates', 'canteen', 'pickup', 'payments'].includes(activeModal) && (
+      {activeModal && !['substitution', 'grades', 'results', 'certificates', 'canteen', 'pickup', 'payments'].includes(activeModal) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4" role="dialog" aria-modal="true">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">

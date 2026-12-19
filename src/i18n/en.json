@@ -812,5 +812,51 @@
       "rejected": "Rejected",
       "enrolled": "Enrolled"
     }
+  },
+  "studentAnalytics": {
+    "title": "Student Results Analytics",
+    "subtitle": "Compare average scores (out of {{max}}) and pass rates (≥ {{pass}}) across stages and class groups",
+    "exportExcel": "Export to Excel",
+    "exporting": "Exporting...",
+    "exportSuccess": "Exported Excel report: {{filename}}",
+    "exportFailed": "Failed to export Excel report. Please try again.",
+    "stageFilter": "Academic Stage",
+    "allStages": "All stages",
+    "unassigned": "Unassigned",
+    "groupFilter": "Class Group / Section",
+    "allGroups": "All groups",
+    "termFilter": "Term",
+    "allTerms": "All terms",
+    "kpi": {
+      "gradedStudents": "Graded Students",
+      "averageScore": "Average Score",
+      "passRate": "Pass Rate",
+      "scoreRange": "Score Range (Min – Max)"
+    },
+    "chartTitle": "Comparative Performance Bar Chart",
+    "chartScaleHint": "Both average score and pass rate share a 0–{{max}} scale (pass threshold ≥ {{pass}})",
+    "chartByStage": "By Stage",
+    "chartByGroup": "By Group",
+    "seriesAverage": "Average Score (/{{max}})",
+    "seriesPassRate": "Pass Rate (%)",
+    "comparisonTableTitle": "Stage & Group Comparison Summary",
+    "groupsCountLabel": "groups",
+    "detailsTableTitle": "Filtered Student Results Details",
+    "studentsCountLabel": "students",
+    "emptyGrades": "No groups or grade records match the active filters.",
+    "noGradedStudents": "No graded students found in the selected filter yet.",
+    "statusPassed": "Passed",
+    "statusBelowPass": "Below Pass",
+    "columns": {
+      "stage": "Stage",
+      "group": "Group / Section",
+      "students": "Graded Students",
+      "records": "Records",
+      "average": "Average Score",
+      "passRate": "Pass Rate",
+      "student": "Student",
+      "subjectsCount": "Subjects",
+      "result": "Result"
+    }
   }
 }
