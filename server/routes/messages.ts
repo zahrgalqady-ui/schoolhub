@@ -4,14 +4,17 @@ import { Router } from 'express';
 import {
   idParamSchema,
   listMessagesQuerySchema,
+  sendBroadcastMessageSchema,
   sendMessageSchema,
+  type BroadcastMessageResponseDto,
+  type MessageBroadcastAudience,
   type MessageDto,
   type MessageRecipientDto,
   type MessagesListResponseDto,
   type UserRole,
 } from '../../shared/schemas.ts';
 import { getDb, type AppDatabase } from '../db.ts';
-import { requireAuth } from '../middleware/auth.ts';
+import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { messages, notifications, roles, users } from '../schema.ts';
 
@@ -97,7 +100,7 @@ messagesRouter.get('/recipients', async (req, res, next) => {
         ),
       )
       .orderBy(asc(roles.name), asc(users.fullName))
-      .limit(200);
+      .limit(1000);
 
     const items: MessageRecipientDto[] = rows.map((row) => ({
       id: row.id,
@@ -259,6 +262,80 @@ messagesRouter.post(
 
       const enriched = await fetchEnrichedMessage(db, createdId);
       res.status(201).json({ message: enriched });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+messagesRouter.post(
+  '/broadcast',
+  requireRole('admin', 'teacher'),
+  validateRequest({ body: sendBroadcastMessageSchema }),
+  async (req, res, next) => {
+    try {
+      const db = getDb();
+      const authUser = req.authUser!;
+      const input = sendBroadcastMessageSchema.parse(req.body);
+
+      const audienceRolesMap: Record<MessageBroadcastAudience, UserRole[]> = {
+        all: ['admin', 'teacher', 'student', 'parent'],
+        student: ['student'],
+        teacher: ['teacher'],
+        parent: ['parent'],
+      };
+      const targetRoles = audienceRolesMap[input.audience];
+
+      const recipientRows = await db
+        .select({ id: users.id })
+        .from(users)
+        .innerJoin(roles, eq(users.roleId, roles.id))
+        .where(
+          and(
+            eq(users.isActive, true),
+            ne(users.id, authUser.id),
+            inArray(roles.name, targetRoles),
+          ),
+        );
+
+      if (recipientRows.length === 0) {
+        res.status(400).json({ error: 'No active recipients found for the selected audience' });
+        return;
+      }
+
+      const recipientIds = recipientRows.map((row) => row.id);
+      const CHUNK_SIZE = 500;
+
+      await db.transaction(async (tx) => {
+        for (let i = 0; i < recipientIds.length; i += CHUNK_SIZE) {
+          const chunk = recipientIds.slice(i, i + CHUNK_SIZE);
+          await tx.insert(messages).values(
+            chunk.map((recipientId) => ({
+              senderId: authUser.id,
+              recipientId,
+              subject: input.subject,
+              body: input.body,
+              isRead: false,
+            })),
+          );
+          await tx.insert(notifications).values(
+            chunk.map((userId) => ({
+              userId,
+              type: 'message',
+              title: input.subject,
+              body: `${authUser.fullName}: ${input.body.slice(0, 120)}`,
+              link: '/messages',
+              isRead: false,
+            })),
+          );
+        }
+      });
+
+      res.status(201).json({
+        ok: true,
+        audience: input.audience,
+        sentCount: recipientIds.length,
+      } satisfies BroadcastMessageResponseDto);
     } catch (error) {
       next(error);
     }

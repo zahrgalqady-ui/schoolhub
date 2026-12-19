@@ -18,6 +18,7 @@ import {
   Settings,
   Sun,
   UserCog,
+  UserPlus,
   Users,
   UsersRound,
   X,
@@ -90,98 +91,152 @@ export function Layout({ pageTitle, children }: LayoutProps) {
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
+  const closeAiChat = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsAiLoading(false);
+    setAiChatOpen(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
   const handleAiSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!aiInput.trim() || isAiLoading) return;
+    if (!aiInput.trim() || isAiLoading || user?.forcePasswordChange) return;
+    const isArLang = i18n.language === 'ar';
     const userMsg = aiInput.trim();
     setAiInput('');
     setAiMessages((prev) => [...prev, { role: 'user', text: userMsg }]);
     setIsAiLoading(true);
-    setAiMessages((prev) => [...prev, { role: 'assistant', text: '' }]);
 
-    abortControllerRef.current = new AbortController();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const appendOrUpdateAssistant = (text: string, hasInserted: boolean) => {
+      setAiMessages((prev) => {
+        const copy = [...prev];
+        if (hasInserted && copy[copy.length - 1]?.role === 'assistant') {
+          copy[copy.length - 1] = { role: 'assistant', text };
+        } else {
+          copy.push({ role: 'assistant', text });
+        }
+        return copy;
+      });
+    };
 
     try {
       const response = await fetch('/api/ai/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
         body: JSON.stringify({ prompt: userMsg, stream: true }),
-        signal: abortControllerRef.current.signal,
+        signal: controller.signal,
       });
 
       if (!response.ok || !response.body) {
-        throw new Error('Failed to start AI stream');
+        let serverMessage = '';
+        try {
+          const errBody = (await response.json()) as { error?: unknown };
+          if (typeof errBody?.error === 'string' && errBody.error.trim()) {
+            serverMessage = errBody.error.trim();
+          }
+        } catch {
+          // Ignore JSON parse errors on non-JSON error responses
+        }
+        if (response.status === 401) {
+          throw new Error(
+            isArLang
+              ? 'يرجى تسجيل الدخول لاستخدام مساعد الذكاء الاصطناعي.'
+              : 'Please sign in to use the AI assistant.',
+          );
+        }
+        throw new Error(
+          serverMessage ||
+            (isArLang
+              ? 'تعذر بدء الاتصال بمساعد الذكاء الاصطناعي.'
+              : 'Failed to start AI stream.'),
+        );
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
+      let buffer = '';
       let accumulatedText = '';
+      let hasAssistantBubble = false;
+      let doneStreaming = false;
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split('\n');
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const dataStr = line.slice(6).trim();
-            if (dataStr === '[DONE]') break;
-            try {
-              const parsed = JSON.parse(dataStr);
-              if (parsed.text) {
-                accumulatedText += parsed.text;
-                setAiMessages((prev) => {
-                  const copy = [...prev];
-                  copy[copy.length - 1] = { role: 'assistant', text: accumulatedText };
-                  return copy;
-                });
-              } else if (parsed.error) {
-                accumulatedText += `\n[Error: ${parsed.error}]`;
-                setAiMessages((prev) => {
-                  const copy = [...prev];
-                  copy[copy.length - 1] = { role: 'assistant', text: accumulatedText };
-                  return copy;
-                });
-              }
-            } catch {}
+      const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const dataStr = line.slice(5).trim();
+        if (dataStr === '[DONE]') {
+          doneStreaming = true;
+          return;
+        }
+        if (!dataStr) return;
+        try {
+          const parsed = JSON.parse(dataStr) as { text?: unknown; error?: unknown };
+          if (typeof parsed.text === 'string' && parsed.text) {
+            accumulatedText += parsed.text;
+            appendOrUpdateAssistant(accumulatedText, hasAssistantBubble);
+            hasAssistantBubble = true;
+          } else if (typeof parsed.error === 'string' && parsed.error) {
+            accumulatedText = accumulatedText
+              ? `${accumulatedText}\n\n${parsed.error}`
+              : parsed.error;
+            appendOrUpdateAssistant(accumulatedText, hasAssistantBubble);
+            hasAssistantBubble = true;
           }
+        } catch {
+          // Ignore malformed SSE event chunks
+        }
+      };
+
+      while (!doneStreaming) {
+        const { value, done } = await reader.read();
+        if (done) {
+          buffer += decoder.decode();
+          if (buffer) {
+            processLine(buffer);
+          }
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          processLine(line);
+          if (doneStreaming) break;
         }
       }
 
       if (!accumulatedText) {
-        setAiMessages((prev) => {
-          const copy = [...prev];
-          copy[copy.length - 1] = {
-            role: 'assistant',
-            text: i18n.language === 'ar' ? 'لم يتم توليد أي رد.' : 'No response generated.',
-          };
-          return copy;
-        });
+        appendOrUpdateAssistant(
+          isArLang ? 'لم يتم توليد أي رد.' : 'No response generated.',
+          hasAssistantBubble,
+        );
       }
-    } catch (err: any) {
-      if (err.name === 'AbortError') return;
-      setAiMessages((prev) => {
-        const copy = [...prev];
-        if (copy[copy.length - 1]?.role === 'assistant' && !copy[copy.length - 1]?.text) {
-          copy[copy.length - 1] = {
-            role: 'assistant',
-            text: i18n.language === 'ar'
-              ? 'عذراً، حدث خطأ أثناء الاتصال بمساعد الذكاء الاصطناعي.'
-              : 'Sorry, an error occurred while communicating with the AI assistant.',
-          };
-        } else {
-          copy.push({
-            role: 'assistant',
-            text: i18n.language === 'ar'
-              ? 'عذراً، حدث خطأ أثناء الاتصال بمساعد الذكاء الاصطناعي.'
-              : 'Sorry, an error occurred while communicating with the AI assistant.',
-          });
-        }
-        return copy;
-      });
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : isArLang
+            ? 'عذراً، حدث خطأ أثناء الاتصال بمساعد الذكاء الاصطناعي.'
+            : 'Sorry, an error occurred while communicating with the AI assistant.';
+      setAiMessages((prev) => [...prev, { role: 'assistant', text: message }]);
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsAiLoading(false);
-      abortControllerRef.current = null;
     }
   };
 
@@ -191,7 +246,7 @@ export function Layout({ pageTitle, children }: LayoutProps) {
 
   const notificationsQuery = useQuery<NotificationsResponseDto>({
     queryKey: ['notifications', 'bell'],
-    enabled: !isPreviewMode && Boolean(user),
+    enabled: !isPreviewMode && Boolean(user) && !user?.forcePasswordChange,
     staleTime: 10_000,
     refetchInterval: 15_000,
     queryFn: () => apiRequest<NotificationsResponseDto>('/api/notifications?limit=12&offset=0'),
@@ -199,7 +254,7 @@ export function Layout({ pageTitle, children }: LayoutProps) {
 
   const academicYearQuery = useQuery<EduPageLiveBarResponseDto>({
     queryKey: ['edupage', 'live-bar', user?.role],
-    enabled: !isPreviewMode && Boolean(user),
+    enabled: !isPreviewMode && Boolean(user) && !user?.forcePasswordChange,
     staleTime: 30_000,
     queryFn: () => apiRequest<EduPageLiveBarResponseDto>('/api/edupage/live-bar'),
   });
@@ -249,7 +304,7 @@ export function Layout({ pageTitle, children }: LayoutProps) {
         setPreviewNotifs((prev) =>
           prev.map((n) => (n.id === notif.id ? { ...n, isRead: true } : n)),
         );
-      } else {
+      } else if (!user?.forcePasswordChange) {
         void markReadMutation.mutateAsync(notif.id);
       }
     }
@@ -262,6 +317,9 @@ export function Layout({ pageTitle, children }: LayoutProps) {
   const handleMarkAllRead = () => {
     if (isPreviewMode) {
       setPreviewNotifs((prev) => prev.map((n) => ({ ...n, isRead: true })));
+      return;
+    }
+    if (user?.forcePasswordChange) {
       return;
     }
     void markAllReadMutation.mutateAsync();
@@ -348,6 +406,12 @@ export function Layout({ pageTitle, children }: LayoutProps) {
           label: t('nav.setup'),
           icon: Building2,
           visible: isStaff,
+        },
+        {
+          to: '/admissions',
+          label: t('nav.admissions'),
+          icon: UserPlus,
+          visible: user?.role === 'admin',
         },
         {
           to: '/users',
@@ -507,11 +571,12 @@ export function Layout({ pageTitle, children }: LayoutProps) {
               <button
                 type="button"
                 onClick={() => setAiChatOpen(true)}
-                className="hidden sm:inline-flex items-center gap-1.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 px-2.5 py-1.5 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors cursor-pointer shadow-xs"
+                className="inline-flex items-center gap-1.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 px-2.5 py-1.5 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors cursor-pointer shadow-xs"
                 title={t('edupage.aiAssistant')}
+                aria-label={isAr ? 'المساعد الذكي' : 'AI Assistant'}
               >
                 <span className="font-extrabold tracking-wide">AI</span>
-                <span>{isAr ? 'المساعد الذكي' : 'AI Assistant'}</span>
+                <span className="hidden sm:inline">{isAr ? 'المساعد الذكي' : 'AI Assistant'}</span>
               </button>
 
               {/* EduPage Help Button */}
@@ -706,8 +771,9 @@ export function Layout({ pageTitle, children }: LayoutProps) {
               </div>
               <button
                 type="button"
-                onClick={() => setAiChatOpen(false)}
-                className="h-8 w-8 rounded-lg text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800 flex items-center justify-center"
+                onClick={closeAiChat}
+                className="h-8 w-8 rounded-lg text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800 flex items-center justify-center cursor-pointer"
+                aria-label={isAr ? 'إغلاق' : 'Close'}
               >
                 <X className="h-4 w-4" />
               </button>

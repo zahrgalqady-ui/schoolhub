@@ -43,7 +43,7 @@ export function AccountPage() {
 
   const accountQuery = useQuery<{ account: UserAccountDetailsDto }>({
     queryKey: ['auth', 'account'],
-    enabled: !isPreviewMode && Boolean(user),
+    enabled: !isPreviewMode && Boolean(user) && !user?.forcePasswordChange,
     queryFn: () => apiRequest<{ account: UserAccountDetailsDto }>('/api/auth/account'),
   });
 
@@ -121,6 +121,11 @@ export function AccountPage() {
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      if (user?.forcePasswordChange) {
+        updateCurrentUser({ ...user, forcePasswordChange: false });
+      }
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'me'] });
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'account'] });
       setPasswordFeedback({
         type: 'success',
         message: t('account.passwordUpdated'),
@@ -207,6 +212,17 @@ export function AccountPage() {
   return (
     <Layout pageTitle={t('account.title')}>
       <div className="space-y-6">
+        {user?.forcePasswordChange && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-sm text-amber-900 dark:text-amber-200"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              يجب تغيير كلمة المرور قبل استخدام بقية أقسام النظام.
+            </span>
+          </div>
+        )}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
             <p className="text-sm text-slate-600 dark:text-slate-400">{t('account.subtitle')}</p>

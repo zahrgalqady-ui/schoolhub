@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
-import bcrypt from 'bcryptjs';
+import bcrypt from 'bcrypt';
 import { and, eq, ne, or, sql } from 'drizzle-orm';
 import { Router } from 'express';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import {
   bootstrapAdminSchema,
   changeOwnEmailSchema,
@@ -20,6 +20,10 @@ import { BOOTSTRAP_ADMIN_LOCK_ID, ensureBaseRoles, getDb, type AppDatabase } fro
 import { env } from '../env.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
 import {
+  runWithForcePasswordChangeFallback,
+  usersWithoutForcePasswordChange,
+} from '../lib/userSchemaCompat.ts';
+import {
   clearSessionCookie,
   createSessionForUser,
   requireAuth,
@@ -28,9 +32,39 @@ import {
 import { validateRequest } from '../middleware/validate.ts';
 import { groups, roles, sessions, students, teachers, users } from '../schema.ts';
 
+// Precomputed asynchronously once at module load (cost 12) to equalize timing on unknown accounts without blocking startup.
+const DUMMY_PASSWORD_HASH_PROMISE = bcrypt.hash(crypto.randomBytes(24).toString('hex'), 12);
+
+const loginIpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 100,
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many login attempts. Please try again later.' },
+});
+
+const bootstrapLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  keyGenerator: (req) => ipKeyGenerator(req.ip ?? 'unknown'),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many login attempts. Please try again later.' },
+});
+
 const loginRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 15,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => {
+    const rawIdentifier =
+      typeof (req.body as { identifier?: unknown } | undefined)?.identifier === 'string'
+        ? (req.body as { identifier: string }).identifier.trim().toLowerCase().slice(0, 128)
+        : '';
+    const ipKey = ipKeyGenerator(req.ip ?? 'unknown');
+    return rawIdentifier ? `${ipKey}:${rawIdentifier}` : ipKey;
+  },
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many login attempts. Please try again later.' },
@@ -44,6 +78,7 @@ function toAuthUser(row: {
   roleName: string;
   preferredLang: string;
   isActive: boolean;
+  forcePasswordChange?: boolean;
   createdAt: Date;
 }): AuthUser {
   return {
@@ -55,6 +90,7 @@ function toAuthUser(row: {
     preferredLang: (row.preferredLang === 'ar' ? 'ar' : 'en') as SupportedLang,
     isActive: row.isActive,
     createdAt: row.createdAt.toISOString(),
+    forcePasswordChange: Boolean(row.forcePasswordChange),
   };
 }
 
@@ -122,7 +158,7 @@ export function createAuthRouter(dbProvider: () => AppDatabase = getDb): Router 
 
 authRouter.post(
   '/bootstrap-admin',
-  loginRateLimiter,
+  bootstrapLimiter,
   validateRequest({ body: bootstrapAdminSchema }),
   async (req, res, next) => {
     try {
@@ -183,7 +219,7 @@ authRouter.post(
         const passwordHash = await bcrypt.hash(body.password, 12);
 
         const [insertedUser] = await tx
-          .insert(users)
+          .insert(usersWithoutForcePasswordChange)
           .values({
             roleId: adminRole.id,
             username: body.username.toLowerCase(),
@@ -194,16 +230,16 @@ authRouter.post(
             isActive: true,
           })
           .returning({
-            id: users.id,
-            username: users.username,
-            email: users.email,
-            fullName: users.fullName,
-            preferredLang: users.preferredLang,
-            isActive: users.isActive,
-            createdAt: users.createdAt,
+            id: usersWithoutForcePasswordChange.id,
+            username: usersWithoutForcePasswordChange.username,
+            email: usersWithoutForcePasswordChange.email,
+            fullName: usersWithoutForcePasswordChange.fullName,
+            preferredLang: usersWithoutForcePasswordChange.preferredLang,
+            isActive: usersWithoutForcePasswordChange.isActive,
+            createdAt: usersWithoutForcePasswordChange.createdAt,
           });
 
-        return { ...insertedUser, roleName: adminRole.name };
+        return { ...insertedUser, forcePasswordChange: false, roleName: adminRole.name };
       });
 
       if (!created) {
@@ -224,9 +260,16 @@ authRouter.post(
 
 authRouter.post(
   '/login',
+  loginIpLimiter,
   loginRateLimiter,
   validateRequest({ body: loginSchema }),
   async (req, res, next) => {
+    const tStart = performance.now();
+    let queryMs = 0;
+    let bcryptMs = 0;
+    let sessionMs = 0;
+    let responseStatus = 500;
+
     try {
       const db = dbProvider();
       const { identifier, password } = req.body as {
@@ -235,56 +278,105 @@ authRouter.post(
       };
       const normalized = identifier.trim().toLowerCase();
 
-      const rows = await db
-        .select({
-          id: users.id,
-          username: users.username,
-          email: users.email,
-          fullName: users.fullName,
-          passwordHash: users.passwordHash,
-          preferredLang: users.preferredLang,
-          isActive: users.isActive,
-          createdAt: users.createdAt,
-          roleName: roles.name,
-        })
-        .from(users)
-        .innerJoin(roles, eq(users.roleId, roles.id))
-        .leftJoin(teachers, eq(users.id, teachers.userId))
-        .where(
-          or(
-            sql`lower(${users.email}) = ${normalized}`,
-            sql`lower(${users.username}) = ${normalized}`,
-            sql`trim(${teachers.phone}) = ${normalized}`,
-          ),
-        )
-        .limit(1);
+      const tQueryStart = performance.now();
+      const rows = await runWithForcePasswordChangeFallback(db, (hasForceCol) =>
+        hasForceCol
+          ? db
+              .select({
+                id: users.id,
+                username: users.username,
+                email: users.email,
+                fullName: users.fullName,
+                passwordHash: users.passwordHash,
+                preferredLang: users.preferredLang,
+                isActive: users.isActive,
+                forcePasswordChange: users.forcePasswordChange,
+                createdAt: users.createdAt,
+                roleName: roles.name,
+              })
+              .from(users)
+              .innerJoin(roles, eq(users.roleId, roles.id))
+              .leftJoin(teachers, eq(users.id, teachers.userId))
+              .where(
+                or(
+                  sql`lower(${users.email}) = ${normalized}`,
+                  sql`lower(${users.username}) = ${normalized}`,
+                  sql`trim(${teachers.phone}) = ${normalized}`,
+                ),
+              )
+              .limit(1)
+          : db
+              .select({
+                id: users.id,
+                username: users.username,
+                email: users.email,
+                fullName: users.fullName,
+                passwordHash: users.passwordHash,
+                preferredLang: users.preferredLang,
+                isActive: users.isActive,
+                createdAt: users.createdAt,
+                roleName: roles.name,
+              })
+              .from(users)
+              .innerJoin(roles, eq(users.roleId, roles.id))
+              .leftJoin(teachers, eq(users.id, teachers.userId))
+              .where(
+                or(
+                  sql`lower(${users.email}) = ${normalized}`,
+                  sql`lower(${users.username}) = ${normalized}`,
+                  sql`trim(${teachers.phone}) = ${normalized}`,
+                ),
+              )
+              .limit(1)
+              .then((resRows) => resRows.map((r) => ({ ...r, forcePasswordChange: false }))),
+      );
+      queryMs = performance.now() - tQueryStart;
 
       const matched = rows[0];
       if (!matched) {
-        console.warn(`[AUTH] Failed login: account not found for identifier="${normalized}"`);
+        const dummyHash = await DUMMY_PASSWORD_HASH_PROMISE;
+        const tBcryptStart = performance.now();
+        await bcrypt.compare(password, dummyHash);
+        bcryptMs = performance.now() - tBcryptStart;
+        responseStatus = 401;
+        console.warn('[AUTH] Failed login: account not found');
         res.status(401).json({ error: 'Invalid credentials' });
         return;
       }
 
-      if (!matched.isActive) {
-        console.warn(`[AUTH] Failed login: inactive account userId=${matched.id}`);
-        res.status(403).json({ error: 'Account is deactivated' });
-        return;
-      }
-
+      const tBcryptStart = performance.now();
       const passwordValid = await bcrypt.compare(password, matched.passwordHash);
+      bcryptMs = performance.now() - tBcryptStart;
       if (!passwordValid) {
+        responseStatus = 401;
         console.warn(`[AUTH] Failed login: invalid password for userId=${matched.id}`);
         res.status(401).json({ error: 'Invalid credentials' });
         return;
       }
 
+      if (!matched.isActive) {
+        responseStatus = 403;
+        console.warn(`[AUTH] Failed login: inactive account userId=${matched.id}`);
+        res.status(403).json({ error: 'Account is deactivated' });
+        return;
+      }
+
+      const tSessionStart = performance.now();
       const { rawToken } = await createSessionForUser(req, matched.id);
+      sessionMs = performance.now() - tSessionStart;
       setSessionCookie(req, res, rawToken);
 
+      responseStatus = 200;
       res.json({ user: toAuthUser(matched) });
     } catch (error) {
       next(error);
+    } finally {
+      if (process.env.PERF_LOG === '1') {
+        const totalMs = performance.now() - tStart;
+        console.info(
+          `[PERF] /auth/login status=${responseStatus} queryMs=${queryMs.toFixed(1)} bcryptMs=${bcryptMs.toFixed(1)} sessionMs=${sessionMs.toFixed(1)} totalMs=${totalMs.toFixed(1)}`,
+        );
+      }
     }
   },
 );
@@ -310,21 +402,41 @@ authRouter.get('/account', requireAuth, async (req, res, next) => {
     const db = dbProvider();
     const authUser = req.authUser!;
 
-    const [row] = await db
-      .select({
-        id: users.id,
-        username: users.username,
-        email: users.email,
-        fullName: users.fullName,
-        preferredLang: users.preferredLang,
-        isActive: users.isActive,
-        createdAt: users.createdAt,
-        roleName: roles.name,
-      })
-      .from(users)
-      .innerJoin(roles, eq(users.roleId, roles.id))
-      .where(eq(users.id, authUser.id))
-      .limit(1);
+    const [row] = await runWithForcePasswordChangeFallback(db, (hasForceCol) =>
+      hasForceCol
+        ? db
+            .select({
+              id: users.id,
+              username: users.username,
+              email: users.email,
+              fullName: users.fullName,
+              preferredLang: users.preferredLang,
+              isActive: users.isActive,
+              forcePasswordChange: users.forcePasswordChange,
+              createdAt: users.createdAt,
+              roleName: roles.name,
+            })
+            .from(users)
+            .innerJoin(roles, eq(users.roleId, roles.id))
+            .where(eq(users.id, authUser.id))
+            .limit(1)
+        : db
+            .select({
+              id: users.id,
+              username: users.username,
+              email: users.email,
+              fullName: users.fullName,
+              preferredLang: users.preferredLang,
+              isActive: users.isActive,
+              createdAt: users.createdAt,
+              roleName: roles.name,
+            })
+            .from(users)
+            .innerJoin(roles, eq(users.roleId, roles.id))
+            .where(eq(users.id, authUser.id))
+            .limit(1)
+            .then((resRows) => resRows.map((r) => ({ ...r, forcePasswordChange: false }))),
+    );
 
     if (!row) {
       res.status(404).json({ error: 'Account not found' });
@@ -398,21 +510,41 @@ authRouter.patch(
       const { email } = changeOwnEmailSchema.parse(req.body);
       const normalizedEmail = email.trim().toLowerCase();
 
-      const [existing] = await db
-        .select({
-          id: users.id,
-          username: users.username,
-          email: users.email,
-          fullName: users.fullName,
-          preferredLang: users.preferredLang,
-          isActive: users.isActive,
-          createdAt: users.createdAt,
-          roleName: roles.name,
-        })
-        .from(users)
-        .innerJoin(roles, eq(users.roleId, roles.id))
-        .where(eq(users.id, authUser.id))
-        .limit(1);
+      const [existing] = await runWithForcePasswordChangeFallback(db, (hasForceCol) =>
+        hasForceCol
+          ? db
+              .select({
+                id: users.id,
+                username: users.username,
+                email: users.email,
+                fullName: users.fullName,
+                preferredLang: users.preferredLang,
+                isActive: users.isActive,
+                forcePasswordChange: users.forcePasswordChange,
+                createdAt: users.createdAt,
+                roleName: roles.name,
+              })
+              .from(users)
+              .innerJoin(roles, eq(users.roleId, roles.id))
+              .where(eq(users.id, authUser.id))
+              .limit(1)
+          : db
+              .select({
+                id: users.id,
+                username: users.username,
+                email: users.email,
+                fullName: users.fullName,
+                preferredLang: users.preferredLang,
+                isActive: users.isActive,
+                createdAt: users.createdAt,
+                roleName: roles.name,
+              })
+              .from(users)
+              .innerJoin(roles, eq(users.roleId, roles.id))
+              .where(eq(users.id, authUser.id))
+              .limit(1)
+              .then((resRows) => resRows.map((r) => ({ ...r, forcePasswordChange: false }))),
+      );
 
       if (!existing) {
         res.status(404).json({ error: 'Account not found' });
@@ -439,22 +571,43 @@ authRouter.patch(
         return;
       }
 
-      const [updated] = await db
-        .update(users)
-        .set({
-          email: normalizedEmail,
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, authUser.id))
-        .returning({
-          id: users.id,
-          username: users.username,
-          email: users.email,
-          fullName: users.fullName,
-          preferredLang: users.preferredLang,
-          isActive: users.isActive,
-          createdAt: users.createdAt,
-        });
+      const [updated] = await runWithForcePasswordChangeFallback(db, (hasForceCol) =>
+        hasForceCol
+          ? db
+              .update(users)
+              .set({
+                email: normalizedEmail,
+                updatedAt: new Date(),
+              })
+              .where(eq(users.id, authUser.id))
+              .returning({
+                id: users.id,
+                username: users.username,
+                email: users.email,
+                fullName: users.fullName,
+                preferredLang: users.preferredLang,
+                isActive: users.isActive,
+                forcePasswordChange: users.forcePasswordChange,
+                createdAt: users.createdAt,
+              })
+          : db
+              .update(users)
+              .set({
+                email: normalizedEmail,
+                updatedAt: new Date(),
+              })
+              .where(eq(users.id, authUser.id))
+              .returning({
+                id: users.id,
+                username: users.username,
+                email: users.email,
+                fullName: users.fullName,
+                preferredLang: users.preferredLang,
+                isActive: users.isActive,
+                createdAt: users.createdAt,
+              })
+              .then((resRows) => resRows.map((r) => ({ ...r, forcePasswordChange: false }))),
+      );
 
       res.json({
         user: toAuthUser({ ...updated, roleName: existing.roleName }),
@@ -511,23 +664,33 @@ authRouter.patch(
 
       const nextPasswordHash = await bcrypt.hash(newPassword, 12);
 
-      await db.transaction(async (tx) => {
-        await tx
-          .update(users)
-          .set({
-            passwordHash: nextPasswordHash,
-            updatedAt: new Date(),
-          })
-          .where(eq(users.id, authUser.id));
-
-        if (req.sessionId) {
+      await runWithForcePasswordChangeFallback(db, (includeForceCol) =>
+        db.transaction(async (tx) => {
           await tx
-            .delete(sessions)
-            .where(and(eq(sessions.userId, authUser.id), ne(sessions.id, req.sessionId)));
-        } else {
-          await tx.delete(sessions).where(eq(sessions.userId, authUser.id));
-        }
-      });
+            .update(users)
+            .set(
+              includeForceCol
+                ? {
+                    passwordHash: nextPasswordHash,
+                    forcePasswordChange: false,
+                    updatedAt: new Date(),
+                  }
+                : {
+                    passwordHash: nextPasswordHash,
+                    updatedAt: new Date(),
+                  },
+            )
+            .where(eq(users.id, authUser.id));
+
+          if (req.sessionId) {
+            await tx
+              .delete(sessions)
+              .where(and(eq(sessions.userId, authUser.id), ne(sessions.id, req.sessionId)));
+          } else {
+            await tx.delete(sessions).where(eq(sessions.userId, authUser.id));
+          }
+        }),
+      );
 
       res.json({ ok: true });
     } catch (error) {

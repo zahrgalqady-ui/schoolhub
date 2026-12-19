@@ -201,7 +201,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setPreviewUser({ ...previewUser, preferredLang: lang });
       return;
     }
-    if (meQuery.data) {
+    if (meQuery.data && !meQuery.data.forcePasswordChange) {
       await langMutation.mutateAsync(lang);
     }
   };

@@ -1,4 +1,4 @@
-import bcrypt from 'bcryptjs';
+import bcrypt from 'bcrypt';
 import { desc, eq, inArray, or } from 'drizzle-orm';
 import { Router } from 'express';
 import {
@@ -10,6 +10,7 @@ import {
   type JobStatus,
 } from '../../shared/schemas.ts';
 import { ensureBaseRoles, getDb } from '../db.ts';
+import { usersWithoutForcePasswordChange } from '../lib/userSchemaCompat.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { validateRequest } from '../middleware/validate.ts';
 import { backgroundJobs, groups, roles, students, users } from '../schema.ts';
@@ -102,7 +103,7 @@ async function processBulkStudentImportJob(
         for (let i = 0; i < validRows.length; i += CHUNK_SIZE) {
           const chunk = validRows.slice(i, i + CHUNK_SIZE);
           const insertedUsers = await tx
-            .insert(users)
+            .insert(usersWithoutForcePasswordChange)
             .values(
               chunk.map((item) => ({
                 roleId: studentRoleId,
@@ -114,7 +115,10 @@ async function processBulkStudentImportJob(
                 isActive: true,
               })),
             )
-            .returning({ id: users.id, username: users.username });
+            .returning({
+              id: usersWithoutForcePasswordChange.id,
+              username: usersWithoutForcePasswordChange.username,
+            });
 
           const userIdByUsername = new Map(insertedUsers.map((u) => [u.username, u.id]));
 

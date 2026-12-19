@@ -12,27 +12,51 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   createAnnouncementSchema,
-  sendMessageSchema,
+  MESSAGE_BROADCAST_AUDIENCES,
   type AnnouncementDto,
   type AnnouncementsListResponseDto,
+  type BroadcastMessageResponseDto,
   type CreateAnnouncementInput,
+  type MessageBroadcastAudience,
   type MessageDto,
   type MessageFolder,
   type MessageRecipientDto,
   type MessagesListResponseDto,
+  type SendBroadcastMessageInput,
   type SendMessageInput,
 } from '../../shared/schemas.ts';
 import { Layout } from '../components/Layout.tsx';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { ApiError, apiRequest } from '../lib/api.ts';
 
-type SendMessageFormValues = z.input<typeof sendMessageSchema>;
+const BROADCAST_VALUE_PREFIX = '__broadcast__:';
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isBroadcastValue(value: string): value is `${typeof BROADCAST_VALUE_PREFIX}${MessageBroadcastAudience}` {
+  if (!value.startsWith(BROADCAST_VALUE_PREFIX)) return false;
+  const audience = value.slice(BROADCAST_VALUE_PREFIX.length);
+  return (MESSAGE_BROADCAST_AUDIENCES as readonly string[]).includes(audience);
+}
+
+const composeMessageFormSchema = z.object({
+  recipientId: z
+    .string()
+    .trim()
+    .min(1, 'Recipient is required')
+    .refine((val) => isBroadcastValue(val) || UUID_PATTERN.test(val), {
+      message: 'Please select a valid recipient',
+    }),
+  subject: z.string().trim().min(1, 'Subject is required').max(200),
+  body: z.string().trim().min(1, 'Message body is required').max(5000),
+});
+
+type SendMessageFormValues = z.input<typeof composeMessageFormSchema>;
 type CreateAnnouncementFormValues = z.input<typeof createAnnouncementSchema>;
 
 const PREVIEW_RECIPIENTS: MessageRecipientDto[] = [
@@ -168,6 +192,8 @@ export function MessagesPage() {
   const recipientsQuery = useQuery<{ items: MessageRecipientDto[] }>({
     queryKey: ['messages', 'recipients'],
     enabled: !isPreviewMode,
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: () => apiRequest<{ items: MessageRecipientDto[] }>('/api/messages/recipients'),
   });
 
@@ -181,8 +207,8 @@ export function MessagesPage() {
     },
   });
 
-  const messageForm = useForm<SendMessageFormValues, unknown, SendMessageInput>({
-    resolver: zodResolver(sendMessageSchema),
+  const messageForm = useForm<SendMessageFormValues, unknown, z.output<typeof composeMessageFormSchema>>({
+    resolver: zodResolver(composeMessageFormSchema),
     defaultValues: {
       recipientId: '',
       subject: '',
@@ -213,6 +239,23 @@ export function MessagesPage() {
       setModalError(null);
       messageForm.reset();
       setToastText(t('messages.sentSuccess'));
+      setTimeout(() => setToastText(null), 3500);
+    },
+  });
+
+  const sendBroadcastMutation = useMutation({
+    mutationFn: (input: SendBroadcastMessageInput) =>
+      apiRequest<BroadcastMessageResponseDto>('/api/messages/broadcast', {
+        method: 'POST',
+        body: input,
+      }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['messages'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      setIsComposeOpen(false);
+      setModalError(null);
+      messageForm.reset();
+      setToastText(t('messages.broadcastSuccess', { count: res.sentCount }));
       setTimeout(() => setToastText(null), 3500);
     },
   });
@@ -260,6 +303,29 @@ export function MessagesPage() {
       : base.filter((r) => r.role === 'admin' || r.role === 'teacher');
   }, [isPreviewMode, recipientsQuery.data, isStaff]);
 
+  const audienceCounts = useMemo(() => {
+    let student = 0;
+    let teacher = 0;
+    let parent = 0;
+    for (const r of availableRecipients) {
+      if (r.role === 'student') student += 1;
+      else if (r.role === 'teacher') teacher += 1;
+      else if (r.role === 'parent') parent += 1;
+    }
+    return {
+      all: availableRecipients.length,
+      student,
+      teacher,
+      parent,
+    };
+  }, [availableRecipients]);
+
+  useEffect(() => {
+    if (isComposeOpen && availableRecipients.length > 0 && !messageForm.getValues('recipientId')) {
+      messageForm.setValue('recipientId', availableRecipients[0].id, { shouldValidate: false });
+    }
+  }, [isComposeOpen, availableRecipients, messageForm]);
+
   const messagesList = useMemo(() => {
     if (!isPreviewMode) return messagesQuery.data?.items ?? [];
     return previewMessages.filter((m) =>
@@ -303,6 +369,57 @@ export function MessagesPage() {
 
   const handleSendSubmit = messageForm.handleSubmit(async (data) => {
     setModalError(null);
+    if (isBroadcastValue(data.recipientId)) {
+      if (!isStaff) {
+        setModalError(t('common.error'));
+        return;
+      }
+      const audience = data.recipientId.slice(BROADCAST_VALUE_PREFIX.length) as MessageBroadcastAudience;
+      if (isPreviewMode) {
+        if (!user) return;
+        const targets =
+          audience === 'all'
+            ? availableRecipients
+            : availableRecipients.filter((r) => r.role === audience);
+        if (targets.length === 0) {
+          setModalError(t('users.emptyTitle'));
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const created: MessageDto[] = targets.map((target) => ({
+          id: crypto.randomUUID(),
+          senderId: 'preview-user',
+          senderName: user.fullName,
+          senderRole: user.role,
+          recipientId: target.id,
+          recipientName: target.fullName,
+          recipientRole: target.role,
+          subject: data.subject,
+          body: data.body,
+          isRead: false,
+          readAt: null,
+          createdAt: nowIso,
+        }));
+        setPreviewMessages((prev) => [...created, ...prev]);
+        setIsComposeOpen(false);
+        messageForm.reset();
+        setToastText(t('messages.broadcastSuccess', { count: created.length }));
+        setTimeout(() => setToastText(null), 3500);
+        return;
+      }
+
+      try {
+        await sendBroadcastMutation.mutateAsync({
+          audience,
+          subject: data.subject,
+          body: data.body,
+        });
+      } catch (err) {
+        setModalError(err instanceof ApiError ? err.message : t('common.error'));
+      }
+      return;
+    }
+
     if (isPreviewMode) {
       const target = availableRecipients.find((r) => r.id === data.recipientId);
       if (!target || !user) return;
@@ -329,7 +446,11 @@ export function MessagesPage() {
     }
 
     try {
-      await sendMessageMutation.mutateAsync(data);
+      await sendMessageMutation.mutateAsync({
+        recipientId: data.recipientId,
+        subject: data.subject,
+        body: data.body,
+      });
     } catch (err) {
       setModalError(err instanceof ApiError ? err.message : t('common.error'));
     }
@@ -400,6 +521,9 @@ export function MessagesPage() {
                 type="button"
                 onClick={() => {
                   setModalError(null);
+                  if (!isPreviewMode) {
+                    void recipientsQuery.refetch();
+                  }
                   messageForm.reset({
                     recipientId: availableRecipients[0]?.id ?? '',
                     subject: '',
@@ -751,20 +875,85 @@ export function MessagesPage() {
               )}
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="message-recipient"
+                  className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   {t('messages.recipient')}
                 </label>
                 <select
+                  id="message-recipient"
+                  disabled={!isPreviewMode && recipientsQuery.isLoading && availableRecipients.length === 0}
                   {...messageForm.register('recipientId')}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 disabled:opacity-60"
                 >
-                  <option value="">{t('messages.selectRecipient')}</option>
-                  {availableRecipients.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.fullName} ({t(`roles.${r.role}`)})
-                    </option>
-                  ))}
+                  <option value="">
+                    {!isPreviewMode && recipientsQuery.isFetching && availableRecipients.length === 0
+                      ? t('common.loading')
+                      : t('messages.selectRecipient')}
+                  </option>
+                  {isStaff && (
+                    <optgroup label={t('messages.groupOptions')}>
+                      <option
+                        value={`${BROADCAST_VALUE_PREFIX}all`}
+                        disabled={audienceCounts.all === 0}
+                      >
+                        {t('messages.audienceAll')} ({audienceCounts.all})
+                      </option>
+                      <option
+                        value={`${BROADCAST_VALUE_PREFIX}student`}
+                        disabled={audienceCounts.student === 0}
+                      >
+                        {t('messages.audienceStudents')} ({audienceCounts.student})
+                      </option>
+                      <option
+                        value={`${BROADCAST_VALUE_PREFIX}teacher`}
+                        disabled={audienceCounts.teacher === 0}
+                      >
+                        {t('messages.audienceTeachers')} ({audienceCounts.teacher})
+                      </option>
+                      <option
+                        value={`${BROADCAST_VALUE_PREFIX}parent`}
+                        disabled={audienceCounts.parent === 0}
+                      >
+                        {t('messages.audienceParents')} ({audienceCounts.parent})
+                      </option>
+                    </optgroup>
+                  )}
+                  {availableRecipients.length > 0 && (
+                    <optgroup label={t('messages.individualOptions')}>
+                      {availableRecipients.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.fullName || r.username} ({t(`roles.${r.role}`, { defaultValue: r.role })})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
+                {!isPreviewMode && recipientsQuery.isError && (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-rose-600 dark:text-rose-400">
+                    <span>
+                      {recipientsQuery.error instanceof ApiError
+                        ? recipientsQuery.error.message
+                        : t('common.error')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void recipientsQuery.refetch()}
+                      className="underline font-medium cursor-pointer shrink-0"
+                    >
+                      {t('common.retry')}
+                    </button>
+                  </div>
+                )}
+                {!isPreviewMode &&
+                  !recipientsQuery.isFetching &&
+                  !recipientsQuery.isError &&
+                  availableRecipients.length === 0 && (
+                    <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">
+                      {t('users.emptyTitle')}
+                    </p>
+                  )}
                 {messageForm.formState.errors.recipientId && (
                   <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">
                     {messageForm.formState.errors.recipientId.message}
@@ -814,10 +1003,12 @@ export function MessagesPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={sendMessageMutation.isPending}
+                  disabled={sendMessageMutation.isPending || sendBroadcastMutation.isPending}
                   className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
                 >
-                  {sendMessageMutation.isPending ? t('messages.sending') : t('messages.send')}
+                  {sendMessageMutation.isPending || sendBroadcastMutation.isPending
+                    ? t('messages.sending')
+                    : t('messages.send')}
                 </button>
               </div>
             </form>

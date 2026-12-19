@@ -36,6 +36,7 @@ export const users = schoolhubSchema.table(
     fullName: varchar('full_name', { length: 150 }).notNull(),
     preferredLang: varchar('preferred_lang', { length: 5 }).default('en').notNull(),
     isActive: boolean('is_active').default(true).notNull(),
+    forcePasswordChange: boolean('force_password_change').default(false).notNull(),
     permissionVersion: integer('permission_version').default(1).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
@@ -766,4 +767,37 @@ export const studentPickups = schoolhubSchema.table(
     index('student_pickups_student_idx').on(table.studentId),
   ],
 );
+
+export const studentApplications = schoolhubSchema.table(
+  'student_applications',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    referenceCode: varchar('reference_code', { length: 32 }).notNull().unique(),
+    studentFullName: varchar('student_full_name', { length: 150 }).notNull(),
+    dateOfBirth: varchar('date_of_birth', { length: 20 }),
+    gender: varchar('gender', { length: 16 }),
+    requestedGrade: varchar('requested_grade', { length: 80 }).notNull(),
+    previousSchool: varchar('previous_school', { length: 160 }),
+    guardianName: varchar('guardian_name', { length: 150 }).notNull(),
+    guardianPhone: varchar('guardian_phone', { length: 40 }).notNull(),
+    guardianEmail: varchar('guardian_email', { length: 255 }).notNull(),
+    address: varchar('address', { length: 300 }),
+    notes: varchar('notes', { length: 1000 }),
+    status: varchar('status', { length: 24 }).default('pending').notNull(),
+    reviewNotes: varchar('review_notes', { length: 1000 }),
+    reviewedBy: uuid('reviewed_by').references(() => users.id, { onDelete: 'set null' }),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true, mode: 'date' }),
+    enrolledStudentId: uuid('enrolled_student_id').references(() => students.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('student_applications_status_idx').on(table.status),
+    index('student_applications_created_at_idx').on(table.createdAt),
+    index('student_applications_guardian_phone_idx').on(table.guardianPhone),
+  ],
+);
+
 

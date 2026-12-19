@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
@@ -9,13 +10,19 @@ import {
   ensureBaseRoles,
   ensureInitialAdminFromEnv,
   formatDbError,
+  getDb,
   isDatabaseConfigured,
   isDbConnectivityError,
   setDbDetached,
   setLastStartupDbReason,
 } from './server/db.ts';
 import { env } from './server/env.ts';
-import { attachSession, verifyCsrfOnMutation } from './server/middleware/auth.ts';
+import { startSessionCleanup } from './server/lib/sessionCleanup.ts';
+import {
+  attachSession,
+  requirePasswordChanged,
+  verifyCsrfOnMutation,
+} from './server/middleware/auth.ts';
 import { requestLogger } from './server/middleware/requestLogger.ts';
 import { academicYearsRouter } from './server/routes/academicYears.ts';
 import { announcementsRouter } from './server/routes/announcements.ts';
@@ -45,6 +52,7 @@ import { excelImportRouter } from './server/routes/excelImport.ts';
 import { settingsRouter } from './server/routes/settings.ts';
 import { edupageRouter } from './server/routes/edupage.ts';
 import { aiRouter } from './server/routes/ai.ts';
+import { admissionsRouter } from './server/routes/admissions.ts';
 import { timeRouter } from './server/routes/time.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -55,6 +63,17 @@ async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
 
   app.set('trust proxy', env.trustProxyHops);
+
+  app.use(
+    compression({
+      filter: (req, res) => {
+        if (req.path === '/api/ai/chat') {
+          return false; // Exclude SSE streaming path from compression buffering
+        }
+        return compression.filter(req, res);
+      },
+    }),
+  );
 
   app.use(
     helmet({
@@ -71,6 +90,7 @@ async function startServer(): Promise<void> {
   app.use('/api/health', healthRouter);
   app.use('/api', createReadinessMiddleware());
   app.use('/api', attachSession);
+  app.use('/api', requirePasswordChanged);
   app.use('/api/auth', authRouter);
   app.use('/api/users', usersRouter);
   app.use('/api/academic-years', academicYearsRouter);
@@ -93,6 +113,7 @@ async function startServer(): Promise<void> {
   app.use('/api/settings', settingsRouter);
   app.use('/api/edupage', edupageRouter);
   app.use('/api/ai', aiRouter);
+  app.use('/api/admissions', admissionsRouter);
   app.use('/api/time', timeRouter);
 
   app.use('/api', (_req, res) => {
@@ -100,8 +121,6 @@ async function startServer(): Promise<void> {
   });
 
   // Public Digital Asset Links endpoint for Android TWA verification.
-  // Registered before express.static (which ignores dotfiles by default) and
-  // before any SPA fallback or Vite middleware so it always returns 200 JSON without auth or redirects.
   app.get('/.well-known/assetlinks.json', (_req, res) => {
     const distAssetLinks = path.resolve(__dirname, 'dist', '.well-known', 'assetlinks.json');
     const publicAssetLinks = path.resolve(__dirname, 'public', '.well-known', 'assetlinks.json');
@@ -122,12 +141,24 @@ async function startServer(): Promise<void> {
 
   if (env.isProduction) {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    // Serve static assets with 1 year immutable cache
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '31536000s',
+        immutable: true,
+      }),
+    );
+    app.use('/assets', (_req, res) => {
+      res.status(404).type('text/plain').send('Asset not found');
+    });
+    app.use(express.static(distDir, { index: false }));
     app.get('*', (req, res, next) => {
       if (/^\/(api|auth|sync|uploads|downloads|\.well-known)(\/|$)/.test(req.path)) {
         next();
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
@@ -168,11 +199,13 @@ async function startServer(): Promise<void> {
     setStartupReadiness('pending', null);
     void (async () => {
       try {
-        // R0-A: Automatic schema/DDL migration on server startup is strictly disabled.
         await ensureBaseRoles();
         await ensureInitialAdminFromEnv();
         setLastStartupDbReason(null);
         setStartupReadiness('ready', null);
+        if (isDatabaseConfigured()) {
+          startSessionCleanup(getDb());
+        }
       } catch (error) {
         const detailed = formatDbError(error);
         const safeReason = toSafeHealthReason(detailed);

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import type { UserRole } from '../shared/schemas.ts';
 import { Layout } from './components/Layout.tsx';
 import { AuthProvider, useAuth } from './contexts/AuthContext.tsx';
@@ -48,6 +48,12 @@ const AccountPage = lazy(() =>
   import('./pages/AccountPage.tsx').then((m) => ({ default: m.AccountPage })),
 );
 const SchoolHubCatalog = lazy(() => import('./pages/CatalogPage.tsx'));
+const ApplyPage = lazy(() =>
+  import('./pages/ApplyPage.tsx').then((m) => ({ default: m.ApplyPage })),
+);
+const AdmissionsPage = lazy(() =>
+  import('./pages/AdmissionsPage.tsx').then((m) => ({ default: m.AdmissionsPage })),
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -67,6 +73,9 @@ interface ErrorBoundaryState {
   error?: Error;
 }
 
+const CHUNK_RELOAD_TIMESTAMP_KEY = 'schoolhub_chunk_last_reload_at';
+const CHUNK_RELOAD_COOLDOWN_MS = 10_000;
+
 class ChunkErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   constructor(props: ErrorBoundaryProps) {
     super(props);
@@ -79,21 +88,33 @@ class ChunkErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryStat
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('[ChunkErrorBoundary caught error]:', error, errorInfo);
-    const chunkFailedMessage = /loading chunk|failed to fetch dynamically imported module/i.test(
-      error.message,
-    );
-    if (chunkFailedMessage) {
-      const reloadKey = 'schoolhub_chunk_reload_attempts';
-      const reloaded = sessionStorage.getItem(reloadKey);
-      if (!reloaded) {
-        sessionStorage.setItem(reloadKey, '1');
+    const chunkFailedMessage =
+      /loading (?:css )?chunk|failed to fetch dynamically imported module|error loading dynamically imported module|importing a module script failed/i.test(
+        error.message,
+      );
+    if (!chunkFailedMessage) {
+      return;
+    }
+    try {
+      const now = Date.now();
+      const rawLastReload = sessionStorage.getItem(CHUNK_RELOAD_TIMESTAMP_KEY);
+      const lastReload = rawLastReload ? Number(rawLastReload) : 0;
+      const withinCooldown = Number.isFinite(lastReload) && lastReload > 0 && now - lastReload < CHUNK_RELOAD_COOLDOWN_MS;
+      if (!withinCooldown) {
+        sessionStorage.setItem(CHUNK_RELOAD_TIMESTAMP_KEY, String(now));
         window.location.reload();
       }
+    } catch {
+      // If sessionStorage is unavailable, fall through to showing the Arabic retry UI.
     }
   }
 
   handleRetry = () => {
-    sessionStorage.removeItem('schoolhub_chunk_reload_attempts');
+    try {
+      sessionStorage.setItem(CHUNK_RELOAD_TIMESTAMP_KEY, String(Date.now()));
+    } catch {
+      // Ignore storage errors and still attempt reload.
+    }
     this.setState({ hasError: false });
     window.location.reload();
   };
@@ -138,6 +159,7 @@ function RouteLoadingFallback() {
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const { user, isLoading } = useAuth();
+  const location = useLocation();
 
   if (isLoading) {
     return <RouteLoadingFallback />;
@@ -145,6 +167,10 @@ function RequireAuth({ children }: { children: ReactNode }) {
 
   if (!user) {
     return <Navigate to="/login" replace />;
+  }
+
+  if (user.forcePasswordChange && location.pathname !== '/account') {
+    return <Navigate to="/account" replace />;
   }
 
   return <>{children}</>;
@@ -193,6 +219,7 @@ export default function App() {
                 <Suspense fallback={<RouteLoadingFallback />}>
                   <Routes>
                     <Route path="/login" element={<LoginPage />} />
+                    <Route path="/apply" element={<ApplyPage />} />
                     <Route
                       path="/"
                       element={
@@ -269,6 +296,16 @@ export default function App() {
                         <RequireAuth>
                           <RequireRole allowed={['admin', 'teacher']}>
                             <SetupPage />
+                          </RequireRole>
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/admissions"
+                      element={
+                        <RequireAuth>
+                          <RequireRole allowed={['admin']}>
+                            <AdmissionsPage />
                           </RequireRole>
                         </RequireAuth>
                       }

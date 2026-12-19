@@ -141,6 +141,7 @@ const trustProxyHops = parseTrustProxyHops(process.env.TRUST_PROXY_HOPS);
 const rawRbacMode = cleanEnvValue(process.env.RBAC_MODE);
 const rbacModeResolution = resolveRbacModeConfig(rawRbacMode);
 const rbacMode = rbacModeResolution.mode;
+const adminPassword = cleanEnvValue(process.env.ADMIN_PASSWORD);
 
 if (rbacModeResolution.isInvalid) {
   console.warn(
@@ -162,5 +163,5 @@ export const env = {
   bootstrapAdminToken,
   adminUsername: cleanEnvValue(process.env.ADMIN_USERNAME) || 'admin',
   adminEmail: cleanEnvValue(process.env.ADMIN_EMAIL).toLowerCase() || 'admin@schoolhub.local',
-  adminPassword: cleanEnvValue(process.env.ADMIN_PASSWORD),
+  adminPassword,
 } as const;

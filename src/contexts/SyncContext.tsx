@@ -93,7 +93,8 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   const [unresolvedConflicts, setUnresolvedConflicts] = useState<SyncConflictRecord[]>([]);
   const [failedOperations, setFailedOperations] = useState<SyncQueueItem[]>([]);
 
-  const activeUserId = activeSyncEnabled ? (user?.id ?? null) : null;
+  const activeUserId =
+    activeSyncEnabled && !user?.forcePasswordChange ? (user?.id ?? null) : null;
 
   const refreshStats = useCallback(async () => {
     const engine = engineRef.current;

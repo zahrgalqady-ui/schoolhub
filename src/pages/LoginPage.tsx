@@ -1,10 +1,10 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, ArrowRight, BookOpenCheck, Database, Languages, Moon, Sun } from 'lucide-react';
+import { AlertCircle, ArrowRight, BookOpenCheck, Database, Languages, Moon, Sun, UserPlus } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
-import { Navigate } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 import {
   bootstrapAdminSchema,
   loginSchema,
@@ -401,6 +401,16 @@ export function LoginPage() {
               )}
             </>
           )}
+
+          <div className="pt-4 mt-4 border-t border-slate-200 dark:border-slate-800">
+            <Link
+              to="/apply"
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 px-4 py-2.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100/80 dark:hover:bg-blue-900/50 transition-colors"
+            >
+              <UserPlus className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{t('admissions.loginCta')}</span>
+            </Link>
+          </div>
         </div>
       </main>
     </div>

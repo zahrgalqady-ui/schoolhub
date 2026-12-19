@@ -253,6 +253,7 @@ export function UsersPage() {
       username: '',
       email: '',
       password: '',
+      phone: '',
       role: 'teacher',
       preferredLang: 'en',
     },
@@ -266,11 +267,14 @@ export function UsersPage() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['students'] });
+      void queryClient.invalidateQueries({ queryKey: ['teachers'] });
+      void queryClient.invalidateQueries({ queryKey: ['messages', 'recipients'] });
       form.reset({
         fullName: '',
         username: '',
         email: '',
         password: '',
+        phone: '',
         role: safeDefaultUserRole,
         preferredLang: activeAccountSettings?.defaultPreferredLang ?? 'en',
       });
@@ -289,6 +293,7 @@ export function UsersPage() {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['parent-children'] });
       void queryClient.invalidateQueries({ queryKey: ['student-parents'] });
+      void queryClient.invalidateQueries({ queryKey: ['messages', 'recipients'] });
     },
   });
 
@@ -566,6 +571,9 @@ export function UsersPage() {
         setFormError(t('common.error'));
       }
     }
+  }, (errors) => {
+    const firstError = Object.values(errors).find((err) => err?.message);
+    setFormError(firstError?.message ? String(firstError.message) : t('common.error'));
   });
 
   const handleToggleStatus = (id: string, nextActive: boolean) => {
@@ -768,6 +776,7 @@ export function UsersPage() {
                   username: '',
                   email: '',
                   password: '',
+                  phone: '',
                   role: safeDefaultUserRole,
                   preferredLang: activeAccountSettings?.defaultPreferredLang ?? 'en',
                 });
@@ -1138,6 +1147,11 @@ export function UsersPage() {
                       </option>
                     ))}
                   </select>
+                  {form.formState.errors.role && (
+                    <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+                      {form.formState.errors.role.message}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1157,6 +1171,27 @@ export function UsersPage() {
                 {form.formState.errors.email && (
                   <p className="mt-1 text-xs text-red-600 dark:text-red-400">
                     {form.formState.errors.email.message}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="user-phone"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  {t('teachers.phoneLabel')}
+                </label>
+                <input
+                  id="user-phone"
+                  type="tel"
+                  placeholder={t('teachers.phonePlaceholder')}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-blue-600"
+                  {...form.register('phone')}
+                />
+                {form.formState.errors.phone && (
+                  <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+                    {form.formState.errors.phone.message}
                   </p>
                 )}
               </div>
@@ -1200,6 +1235,11 @@ export function UsersPage() {
                       </option>
                     ))}
                   </select>
+                  {form.formState.errors.preferredLang && (
+                    <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+                      {form.formState.errors.preferredLang.message}
+                    </p>
+                  )}
                 </div>
               </div>
 

@@ -1,10 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import bcrypt from 'bcryptjs';
+import bcrypt from 'bcrypt';
 import { and, eq, sql } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import { env } from './env.ts';
+import { usersWithoutForcePasswordChange } from './lib/userSchemaCompat.ts';
 import * as schema from './schema.ts';
 
 export type AppDatabase = PostgresJsDatabase<typeof schema>;
@@ -30,12 +31,20 @@ function safeDecode(value: string): string {
 }
 
 function createPgClient(databaseUrl: string): postgres.Sql {
+  // Supabase Supavisor / Pooler sizing:
+  // prepare: false & max_pipeline: 1 prevent protocol desync / hung ClientRead states in transaction pooling mode (port 6543)
+  // fetch_types: false avoids extra type-discovery round-trips on pooler connections (schema uses built-in PG types only)
+  // keep_alive: 30 detects dropped/half-open proxy sockets promptly; idle_timeout: 20 & max_lifetime: 1800 recycle stale slots
   const baseOptions = {
     ssl: 'require' as const,
     prepare: false,
+    max_pipeline: 1,
+    fetch_types: false,
     connect_timeout: 15,
     idle_timeout: 20,
-    max: 20,
+    max_lifetime: 60 * 30,
+    keep_alive: 30,
+    max: 10,
   };
 
   const schemeIdx = databaseUrl.indexOf('://');
@@ -438,13 +447,11 @@ export async function ensureBaseRoles(): Promise<void> {
 export const BOOTSTRAP_ADMIN_LOCK_ID = 724910384;
 
 export async function ensureInitialAdminFromEnv(): Promise<void> {
-  if (dbDetached || !dbInstance || !env.adminPassword) {
+  if (dbDetached || !dbInstance) {
     return;
   }
 
   await ensureBaseRoles();
-
-  const passwordHash = await bcrypt.hash(env.adminPassword, 12);
 
   const created = await dbInstance.transaction(async (tx) => {
     // Share the exact same transaction-scoped advisory lock as POST /api/auth/bootstrap-admin
@@ -462,6 +469,16 @@ export async function ensureInitialAdminFromEnv(): Promise<void> {
       return false;
     }
 
+    if (!env.adminPassword) {
+      if (env.isProduction) {
+        console.error(
+          '[SchoolHub] ERROR: ADMIN_PASSWORD is required in production to create the initial administrator account (no admin exists in database).',
+        );
+        process.exit(1);
+      }
+      return false;
+    }
+
     const [adminRole] = await tx
       .select({ id: schema.roles.id })
       .from(schema.roles)
@@ -472,8 +489,10 @@ export async function ensureInitialAdminFromEnv(): Promise<void> {
       return false;
     }
 
+    const passwordHash = await bcrypt.hash(env.adminPassword, 12);
+
     const inserted = await tx
-      .insert(schema.users)
+      .insert(usersWithoutForcePasswordChange)
       .values({
         roleId: adminRole.id,
         username: env.adminUsername,
@@ -484,7 +503,7 @@ export async function ensureInitialAdminFromEnv(): Promise<void> {
         isActive: true,
       })
       .onConflictDoNothing()
-      .returning({ id: schema.users.id });
+      .returning({ id: usersWithoutForcePasswordChange.id });
 
     return inserted.length > 0;
   });

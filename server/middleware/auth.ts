@@ -10,6 +10,7 @@ import {
 } from '../../shared/schemas.ts';
 import { getDb, isDatabaseConfigured, isDbConnectivityError } from '../db.ts';
 import { env } from '../env.ts';
+import { runWithForcePasswordChangeFallback } from '../lib/userSchemaCompat.ts';
 import { roles, sessions, users } from '../schema.ts';
 
 export const SESSION_COOKIE_NAME = 'schoolhub_session';
@@ -208,23 +209,49 @@ export async function attachSession(req: Request, _res: Response, next: NextFunc
     const tokenHash = hashSessionToken(rawToken);
     const now = new Date();
 
-    const rows = await db
-      .select({
-        sessionId: sessions.id,
-        userId: users.id,
-        username: users.username,
-        email: users.email,
-        fullName: users.fullName,
-        preferredLang: users.preferredLang,
-        isActive: users.isActive,
-        createdAt: users.createdAt,
-        roleName: roles.name,
-      })
-      .from(sessions)
-      .innerJoin(users, eq(sessions.userId, users.id))
-      .innerJoin(roles, eq(users.roleId, roles.id))
-      .where(and(eq(sessions.tokenHash, tokenHash), gt(sessions.expiresAt, now)))
-      .limit(1);
+    const tQueryStart = performance.now();
+    const rows = await runWithForcePasswordChangeFallback(db, (hasForceCol) =>
+      hasForceCol
+        ? db
+            .select({
+              sessionId: sessions.id,
+              userId: users.id,
+              username: users.username,
+              email: users.email,
+              fullName: users.fullName,
+              preferredLang: users.preferredLang,
+              isActive: users.isActive,
+              forcePasswordChange: users.forcePasswordChange,
+              createdAt: users.createdAt,
+              roleName: roles.name,
+            })
+            .from(sessions)
+            .innerJoin(users, eq(sessions.userId, users.id))
+            .innerJoin(roles, eq(users.roleId, roles.id))
+            .where(and(eq(sessions.tokenHash, tokenHash), gt(sessions.expiresAt, now)))
+            .limit(1)
+        : db
+            .select({
+              sessionId: sessions.id,
+              userId: users.id,
+              username: users.username,
+              email: users.email,
+              fullName: users.fullName,
+              preferredLang: users.preferredLang,
+              isActive: users.isActive,
+              createdAt: users.createdAt,
+              roleName: roles.name,
+            })
+            .from(sessions)
+            .innerJoin(users, eq(sessions.userId, users.id))
+            .innerJoin(roles, eq(users.roleId, roles.id))
+            .where(and(eq(sessions.tokenHash, tokenHash), gt(sessions.expiresAt, now)))
+            .limit(1)
+            .then((result) => result.map((r) => ({ ...r, forcePasswordChange: false }))),
+    );
+    if (process.env.PERF_LOG === '1') {
+      console.info(`[PERF] attachSession queryMs=${(performance.now() - tQueryStart).toFixed(1)}`);
+    }
 
     const match = rows[0];
     if (!match) {
@@ -254,6 +281,7 @@ export async function attachSession(req: Request, _res: Response, next: NextFunc
       preferredLang: isValidLang(match.preferredLang) ? match.preferredLang : 'en',
       isActive: match.isActive,
       createdAt: match.createdAt.toISOString(),
+      forcePasswordChange: match.forcePasswordChange,
     };
 
     next();
@@ -264,6 +292,23 @@ export async function attachSession(req: Request, _res: Response, next: NextFunc
     }
     next(error);
   }
+}
+
+const ALLOWED_PATHS_WHEN_FORCE_PASSWORD_CHANGE = new Set([
+  '/auth/me',
+  '/auth/password',
+  '/auth/logout',
+]);
+
+export function requirePasswordChanged(req: Request, res: Response, next: NextFunction): void {
+  if (req.authUser?.forcePasswordChange) {
+    const normalizedPath = req.path.replace(/\/+$/, '') || '/';
+    if (!ALLOWED_PATHS_WHEN_FORCE_PASSWORD_CHANGE.has(normalizedPath)) {
+      res.status(403).json({ error: 'Password change required', forcePasswordChange: true });
+      return;
+    }
+  }
+  next();
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {

@@ -152,6 +152,7 @@ export function TeachersPage() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['teachers'] });
       void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['messages', 'recipients'] });
       setIsCreateOpen(false);
       setFormError(null);
       createForm.reset();

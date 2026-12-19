@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import bcrypt from 'bcryptjs';
+import bcrypt from 'bcrypt';
 import { and, eq, or, sql } from 'drizzle-orm';
 import {
   ensureBaseRoles,

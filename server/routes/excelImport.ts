@@ -19,6 +19,7 @@ import {
   parseExcelWorkbookBuffer,
 } from '../lib/excelTemplates.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
+import { usersWithoutForcePasswordChange } from '../lib/userSchemaCompat.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
 import {
   groups,
@@ -330,7 +331,7 @@ export async function importStudentsRows(
           const uniqueEmail = `${uniqueUsername}@schoolhub.local`;
 
           const [newUser] = await tx
-            .insert(users)
+            .insert(usersWithoutForcePasswordChange)
             .values({
               roleId: studentRoleId,
               username: uniqueUsername,
@@ -340,7 +341,7 @@ export async function importStudentsRows(
               preferredLang: defaultPreferredLang,
               isActive: true,
             })
-            .returning({ id: users.id });
+            .returning({ id: usersWithoutForcePasswordChange.id });
 
           await tx.insert(students).values({
             userId: newUser.id,
@@ -530,7 +531,7 @@ export async function importTeachersRows(
           );
 
           const [newUser] = await tx
-            .insert(users)
+            .insert(usersWithoutForcePasswordChange)
             .values({
               roleId: teacherRoleId,
               username,
@@ -540,7 +541,7 @@ export async function importTeachersRows(
               preferredLang: defaultPreferredLang,
               isActive: true,
             })
-            .returning({ id: users.id });
+            .returning({ id: usersWithoutForcePasswordChange.id });
 
           await tx.insert(teachers).values({
             userId: newUser.id,
@@ -699,7 +700,7 @@ export async function importParentsRows(
             const preferredUsername = email.split('@')[0] ?? '';
             const username = await allocateUniqueUsername(txDb, preferredUsername, 'parent');
             const [inserted] = await tx
-              .insert(users)
+              .insert(usersWithoutForcePasswordChange)
               .values({
                 roleId: parentRoleId,
                 username,
@@ -709,7 +710,7 @@ export async function importParentsRows(
                 preferredLang: defaultPreferredLang,
                 isActive: true,
               })
-              .returning({ id: users.id });
+              .returning({ id: usersWithoutForcePasswordChange.id });
             parentUser = inserted;
             isNewParent = true;
           }

@@ -86,7 +86,7 @@ export const createUserSchema = z.object({
   email: z.string().trim().email('Valid email is required').max(255).optional().or(z.literal('')),
   fullName: z.string().trim().min(2, 'Full three-part name is required').max(150),
   password: z.string().min(8, 'Password must be at least 8 characters').max(128),
-  phone: z.string().trim().min(3, 'Phone number is required').max(40),
+  phone: z.string().trim().max(40).optional().or(z.literal('')),
   role: userRoleSchema,
   preferredLang: supportedLangSchema.default('en'),
 });
@@ -288,6 +288,7 @@ export interface AuthUser {
   preferredLang: SupportedLang;
   isActive: boolean;
   createdAt: string;
+  forcePasswordChange?: boolean;
 }
 
 export interface AcademicYearDto {
@@ -696,6 +697,22 @@ export const sendMessageSchema = z.object({
   body: z.string().trim().min(1, 'Message body is required').max(5000),
 });
 export type SendMessageInput = z.infer<typeof sendMessageSchema>;
+
+export const MESSAGE_BROADCAST_AUDIENCES = ['all', 'student', 'teacher', 'parent'] as const;
+export type MessageBroadcastAudience = (typeof MESSAGE_BROADCAST_AUDIENCES)[number];
+
+export const sendBroadcastMessageSchema = z.object({
+  audience: z.enum(MESSAGE_BROADCAST_AUDIENCES),
+  subject: z.string().trim().min(1, 'Subject is required').max(200),
+  body: z.string().trim().min(1, 'Message body is required').max(5000),
+});
+export type SendBroadcastMessageInput = z.infer<typeof sendBroadcastMessageSchema>;
+
+export interface BroadcastMessageResponseDto {
+  ok: true;
+  audience: MessageBroadcastAudience;
+  sentCount: number;
+}
 
 export const listMessagesQuerySchema = paginationQuerySchema.extend({
   folder: z.enum(MESSAGE_FOLDERS).default('inbox'),
@@ -1297,6 +1314,104 @@ export interface StudentPickupDto {
   status: PickupStatus;
   updatedAt: string;
 }
+
+export const APPLICATION_STATUSES = [
+  'pending',
+  'under_review',
+  'approved',
+  'rejected',
+  'enrolled',
+] as const;
+export type ApplicationStatus = (typeof APPLICATION_STATUSES)[number];
+
+export const APPLICATION_GENDERS = ['male', 'female'] as const;
+export type ApplicationGender = (typeof APPLICATION_GENDERS)[number];
+
+export const submitApplicationSchema = z.object({
+  studentFullName: z.string().trim().min(2).max(150),
+  dateOfBirth: z
+    .union([isoCalendarDateSchema, z.literal(''), z.null()])
+    .optional(),
+  gender: z.union([z.enum(APPLICATION_GENDERS), z.literal(''), z.null()]).optional(),
+  requestedGrade: z.string().trim().min(1).max(80),
+  previousSchool: z.string().trim().max(160).optional().or(z.literal('')),
+  guardianName: z.string().trim().min(2).max(150),
+  guardianPhone: z.string().trim().min(6).max(40),
+  guardianEmail: z.string().trim().email().max(255),
+  address: z.string().trim().max(300).optional().or(z.literal('')),
+  notes: z.string().trim().max(1000).optional().or(z.literal('')),
+});
+export type SubmitApplicationInput = z.infer<typeof submitApplicationSchema>;
+
+export const applicationStatusLookupQuerySchema = z.object({
+  code: z.string().trim().min(4).max(32),
+  phone: z.string().trim().min(6).max(40),
+});
+
+export const listApplicationsQuerySchema = z.object({
+  status: z.enum(APPLICATION_STATUSES).optional(),
+  search: z.string().trim().max(100).optional(),
+});
+
+export const updateApplicationStatusSchema = z.object({
+  status: z.enum(['pending', 'under_review', 'approved', 'rejected']),
+  reviewNotes: z.string().trim().max(1000).optional().or(z.literal('')).nullable(),
+});
+export type UpdateApplicationStatusInput = z.infer<typeof updateApplicationStatusSchema>;
+
+export const enrollApplicationSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3)
+    .max(64)
+    .regex(/^[a-zA-Z0-9._-]+$/),
+  email: z.string().trim().email().max(255),
+  password: z.string().min(6).max(128),
+  studentCode: z.string().trim().min(2).max(40),
+  groupId: uuidSchema.optional().or(z.literal('')).nullable(),
+  preferredLang: z.enum(SUPPORTED_LANGS).default('ar'),
+  reviewNotes: z.string().trim().max(1000).optional().or(z.literal('')).nullable(),
+});
+export type EnrollApplicationInput = z.infer<typeof enrollApplicationSchema>;
+
+export interface StudentApplicationDto {
+  id: string;
+  referenceCode: string;
+  studentFullName: string;
+  dateOfBirth: string | null;
+  gender: ApplicationGender | null;
+  requestedGrade: string;
+  previousSchool: string | null;
+  guardianName: string;
+  guardianPhone: string;
+  guardianEmail: string;
+  address: string | null;
+  notes: string | null;
+  status: ApplicationStatus;
+  reviewNotes: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  enrolledStudentId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicApplicationStatusDto {
+  referenceCode: string;
+  studentFullName: string;
+  requestedGrade: string;
+  status: ApplicationStatus;
+  reviewNotes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ApplicationsListResponseDto {
+  items: StudentApplicationDto[];
+  counts: Record<ApplicationStatus, number>;
+}
+
 
 
 

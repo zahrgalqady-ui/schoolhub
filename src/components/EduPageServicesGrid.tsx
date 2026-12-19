@@ -687,7 +687,7 @@ export function EduPageServicesGrid({
       icon: UserPlus,
       iconColor: 'text-slate-600 dark:text-slate-400',
       bgColor: 'hover:border-slate-400 dark:hover:border-slate-600',
-      action: () => setActiveModal('applications'),
+      action: () => navigate(isAdmin ? '/admissions' : '/apply'),
     },
     {
       id: 'payments',

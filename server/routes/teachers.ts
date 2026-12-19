@@ -1,4 +1,4 @@
-import bcrypt from 'bcryptjs';
+import bcrypt from 'bcrypt';
 import { asc, count, eq, inArray, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import {
@@ -12,6 +12,7 @@ import {
 } from '../../shared/schemas.ts';
 import { ensureBaseRoles, getDb } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
+import { usersWithoutForcePasswordChange } from '../lib/userSchemaCompat.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
@@ -251,7 +252,7 @@ teachersRouter.post(
 
       const created = await db.transaction(async (tx) => {
         const [insertedUser] = await tx
-          .insert(users)
+          .insert(usersWithoutForcePasswordChange)
           .values({
             roleId: teacherRole.id,
             username: input.username.toLowerCase(),
@@ -262,11 +263,11 @@ teachersRouter.post(
             isActive: true,
           })
           .returning({
-            id: users.id,
-            fullName: users.fullName,
-            username: users.username,
-            email: users.email,
-            isActive: users.isActive,
+            id: usersWithoutForcePasswordChange.id,
+            fullName: usersWithoutForcePasswordChange.fullName,
+            username: usersWithoutForcePasswordChange.username,
+            email: usersWithoutForcePasswordChange.email,
+            isActive: usersWithoutForcePasswordChange.isActive,
           });
 
         const [insertedTeacher] = await tx

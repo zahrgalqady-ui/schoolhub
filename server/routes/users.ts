@@ -1,4 +1,4 @@
-import bcrypt from 'bcryptjs';
+import bcrypt from 'bcrypt';
 import { and, asc, count, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -24,6 +24,7 @@ import {
 } from '../../shared/schemas.ts';
 import { ensureBaseRoles, getDb, type AppDatabase } from '../db.ts';
 import { getPgErrorCode } from '../lib/pgErrors.ts';
+import { usersWithoutForcePasswordChange } from '../lib/userSchemaCompat.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { requirePermission } from '../middleware/rbac.ts';
 import { validateRequest } from '../middleware/validate.ts';
@@ -346,7 +347,7 @@ export function createUsersRouter(
           email?: string;
           fullName: string;
           password: string;
-          phone: string;
+          phone?: string;
           role: UserRole;
           preferredLang: SupportedLang;
         };
@@ -394,7 +395,7 @@ export function createUsersRouter(
             : `${uniqueUsername}@schoolhub.local`;
 
           const [insertedUser] = await tx
-            .insert(users)
+            .insert(usersWithoutForcePasswordChange)
             .values({
               roleId: targetRole.id,
               username: uniqueUsername,
@@ -405,20 +406,20 @@ export function createUsersRouter(
               isActive: true,
             })
             .returning({
-              id: users.id,
-              username: users.username,
-              email: users.email,
-              fullName: users.fullName,
-              preferredLang: users.preferredLang,
-              isActive: users.isActive,
-              createdAt: users.createdAt,
+              id: usersWithoutForcePasswordChange.id,
+              username: usersWithoutForcePasswordChange.username,
+              email: usersWithoutForcePasswordChange.email,
+              fullName: usersWithoutForcePasswordChange.fullName,
+              preferredLang: usersWithoutForcePasswordChange.preferredLang,
+              isActive: usersWithoutForcePasswordChange.isActive,
+              createdAt: usersWithoutForcePasswordChange.createdAt,
             });
 
           if (input.role === 'teacher') {
             await tx.insert(teachers).values({
               userId: insertedUser.id,
               employeeCode: `TCH-${insertedUser.id.slice(0, 8).toUpperCase()}`,
-              phone: input.phone || null,
+              phone: input.phone?.trim() ? input.phone.trim() : null,
             });
           } else if (input.role === 'student') {
             await tx.insert(students).values({
