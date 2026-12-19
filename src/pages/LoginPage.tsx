@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, ArrowRight, BookOpenCheck, Database, Languages, Moon, Sun } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { Navigate } from 'react-router-dom';
@@ -32,6 +32,11 @@ export function LoginPage() {
   } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [serverError, setServerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    // Prefetch DashboardPage in background upon loading login page
+    void import('./DashboardPage.tsx');
+  }, []);
 
   const healthQuery = useQuery<DbHealthResponse>({
     queryKey: ['health', 'db'],

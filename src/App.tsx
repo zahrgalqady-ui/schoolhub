@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { lazy, Suspense, type ReactNode } from 'react';
+import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import type { UserRole } from '../shared/schemas.ts';
@@ -54,31 +54,93 @@ const queryClient = new QueryClient({
     queries: {
       refetchOnWindowFocus: false,
       retry: 1,
-      staleTime: 30_000,
-      gcTime: 300_000,
     },
   },
 });
 
+interface ErrorBoundaryProps {
+  children: ReactNode;
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  error?: Error;
+}
+
+class ChunkErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  constructor(props: ErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    console.error('[ChunkErrorBoundary caught error]:', error, errorInfo);
+    const chunkFailedMessage = /loading chunk|failed to fetch dynamically imported module/i.test(
+      error.message,
+    );
+    if (chunkFailedMessage) {
+      const reloadKey = 'schoolhub_chunk_reload_attempts';
+      const reloaded = sessionStorage.getItem(reloadKey);
+      if (!reloaded) {
+        sessionStorage.setItem(reloadKey, '1');
+        window.location.reload();
+      }
+    }
+  }
+
+  handleRetry = () => {
+    sessionStorage.removeItem('schoolhub_chunk_reload_attempts');
+    this.setState({ hasError: false });
+    window.location.reload();
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#090d16] p-4 text-center">
+          <div className="max-w-md w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 shadow-xl space-y-4">
+            <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+              حدث خطأ في تحميل الصفحة
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              ربما تم تحديث النظام بنسخة جديدة. يرجى المحاولة مرة أخرى لتحديث الموارد.
+            </p>
+            <button
+              type="button"
+              onClick={this.handleRetry}
+              className="rounded-xl bg-blue-600 hover:bg-blue-700 px-5 py-2.5 text-xs font-semibold text-white transition-colors cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
 function RouteLoadingFallback() {
-  const { t } = useTranslation();
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#090d16] text-sm text-slate-600 dark:text-slate-400">
-      {t('common.loading')}
+    <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#090d16] text-sm font-medium text-slate-600 dark:text-slate-400">
+      <div className="flex items-center gap-2">
+        <span className="h-4 w-4 rounded-full border-2 border-blue-600 border-t-transparent animate-spin" />
+        <span>جاري التحميل...</span>
+      </div>
     </div>
   );
 }
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const { user, isLoading } = useAuth();
-  const { t } = useTranslation();
 
   if (isLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#090d16] text-sm text-slate-600 dark:text-slate-400">
-        {t('common.loading')}
-      </div>
-    );
+    return <RouteLoadingFallback />;
   }
 
   if (!user) {
@@ -122,137 +184,139 @@ function RequireRole({
 
 export default function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <ThemeProvider>
-        <AuthProvider>
-          <SyncProvider>
-            <BrowserRouter>
-              <Suspense fallback={<RouteLoadingFallback />}>
-                <Routes>
-                  <Route path="/login" element={<LoginPage />} />
-                  <Route
-                    path="/"
-                    element={
-                      <RequireAuth>
-                        <DashboardPage />
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/timetable"
-                    element={
-                      <RequireAuth>
-                        <TimetablePage />
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/lessons"
-                    element={
-                      <RequireAuth>
-                        <LessonsPage />
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/attendance"
-                    element={
-                      <RequireAuth>
-                        <AttendancePage />
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/messages"
-                    element={
-                      <RequireAuth>
-                        <MessagesPage />
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/groups"
-                    element={
-                      <RequireAuth>
-                        <RequireRole allowed={['admin', 'teacher']}>
-                          <GroupsPage />
-                        </RequireRole>
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/teachers"
-                    element={
-                      <RequireAuth>
-                        <RequireRole allowed={['admin', 'teacher']}>
-                          <TeachersPage />
-                        </RequireRole>
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/subjects"
-                    element={
-                      <RequireAuth>
-                        <RequireRole allowed={['admin', 'teacher']}>
-                          <SubjectsPage />
-                        </RequireRole>
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/setup"
-                    element={
-                      <RequireAuth>
-                        <RequireRole allowed={['admin', 'teacher']}>
-                          <SetupPage />
-                        </RequireRole>
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/users"
-                    element={
-                      <RequireAuth>
-                        <RequireRole allowed={['admin']}>
-                          <UsersPage />
-                        </RequireRole>
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/settings"
-                    element={
-                      <RequireAuth>
-                        <RequireRole allowed={['admin']}>
-                          <SettingsPage />
-                        </RequireRole>
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/account"
-                    element={
-                      <RequireAuth>
-                        <AccountPage />
-                      </RequireAuth>
-                    }
-                  />
-                  <Route
-                    path="/catalog"
-                    element={
-                      <RequireAuth>
-                        <SchoolHubCatalog />
-                      </RequireAuth>
-                    }
-                  />
-                  <Route path="*" element={<Navigate to="/" replace />} />
-                </Routes>
-              </Suspense>
-            </BrowserRouter>
-          </SyncProvider>
-        </AuthProvider>
-      </ThemeProvider>
-    </QueryClientProvider>
+    <ChunkErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider>
+          <AuthProvider>
+            <SyncProvider>
+              <BrowserRouter>
+                <Suspense fallback={<RouteLoadingFallback />}>
+                  <Routes>
+                    <Route path="/login" element={<LoginPage />} />
+                    <Route
+                      path="/"
+                      element={
+                        <RequireAuth>
+                          <DashboardPage />
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/timetable"
+                      element={
+                        <RequireAuth>
+                          <TimetablePage />
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/lessons"
+                      element={
+                        <RequireAuth>
+                          <LessonsPage />
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/attendance"
+                      element={
+                        <RequireAuth>
+                          <AttendancePage />
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/messages"
+                      element={
+                        <RequireAuth>
+                          <MessagesPage />
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/groups"
+                      element={
+                        <RequireAuth>
+                          <RequireRole allowed={['admin', 'teacher']}>
+                            <GroupsPage />
+                          </RequireRole>
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/teachers"
+                      element={
+                        <RequireAuth>
+                          <RequireRole allowed={['admin', 'teacher']}>
+                            <TeachersPage />
+                          </RequireRole>
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/subjects"
+                      element={
+                        <RequireAuth>
+                          <RequireRole allowed={['admin', 'teacher']}>
+                            <SubjectsPage />
+                          </RequireRole>
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/setup"
+                      element={
+                        <RequireAuth>
+                          <RequireRole allowed={['admin', 'teacher']}>
+                            <SetupPage />
+                          </RequireRole>
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/users"
+                      element={
+                        <RequireAuth>
+                          <RequireRole allowed={['admin']}>
+                            <UsersPage />
+                          </RequireRole>
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/settings"
+                      element={
+                        <RequireAuth>
+                          <RequireRole allowed={['admin']}>
+                            <SettingsPage />
+                          </RequireRole>
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/account"
+                      element={
+                        <RequireAuth>
+                          <AccountPage />
+                        </RequireAuth>
+                      }
+                    />
+                    <Route
+                      path="/catalog"
+                      element={
+                        <RequireAuth>
+                          <SchoolHubCatalog />
+                        </RequireAuth>
+                      }
+                    />
+                    <Route path="*" element={<Navigate to="/" replace />} />
+                  </Routes>
+                </Suspense>
+              </BrowserRouter>
+            </SyncProvider>
+          </AuthProvider>
+        </ThemeProvider>
+      </QueryClientProvider>
+    </ChunkErrorBoundary>
   );
 }
